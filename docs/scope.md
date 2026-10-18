@@ -160,6 +160,6 @@ Full citations are in the Phase 1 deck (section 9).
 
 ## 12. Environment
 
-- PostgreSQL 17 (local), database `grid_analytics`
+- PostgreSQL 18.6 (the server version the code connects to; local), database `grid_analytics`
 - Python virtual environment; packages pinned in `requirements.txt`
 - `.env` holds `DB_PASSWORD` and `ENTSOE_API_KEY` and is never committed; `data/` is excluded from git
