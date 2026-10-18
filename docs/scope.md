@@ -3,64 +3,163 @@
 **Project:** Renewable Grid Integration and Price Volatility Analytics
 **Programme:** M.Tech (AIML), Symbiosis Institute of Technology, Pune
 **Courses:** Data Engineering Essentials + Exploratory Data Analysis (common capstone)
-**Last updated:** 10 October 2026 (revised after inspecting the actual OPSD file)
+**Project ID:** 7 | Energy & Smart Grid Analytics | SDG 7
+**Last updated:** 18 October 2026 (revised after the literature review and the OPSD vs API checks)
 
-## 1. Unit of analysis: bidding zones
+## 1. Problem framing
 
-Electricity prices in Europe are set per **bidding zone**, not per country. Germany and Luxembourg share one zone (`DE_LU`), Denmark has two (`DK_1`, `DK_2`), and Norway and Sweden have several each. This project compares **zones**.
+The growing integration of renewable energy is reshaping electricity prices in Europe. Wind and solar are the primary variable drivers, because their output follows the weather rather than demand. The project builds a quality-checked dataset and pipeline, and uses it to study how renewable output relates to price level, volatility, negative-price hours and the market value of wind and solar.
 
-## 2. Selected zones
+## 2. Unit of analysis: bidding zones
 
-| Zone | Grid character | Usable OPSD coverage |
-|---|---|---|
-| `DK_1` (West Denmark) | Very wind-heavy | Jan 2015 to Sep 2020 |
-| `DE` (Germany) | Wind, solar and coal; Europe's largest market | Jan 2015 to Sep 2020 (see 4.2 for how price is stitched) |
-| `IT_NORD` (Northern Italy) | Solar and gas | Jan 2015 to Sep 2020 |
-| `NO_2` (Southern Norway) | Hydro-dominated price contrast | Jan 2015 to Sep 2020 (price, load, small wind only) |
-| `GB_GBN` (Great Britain) | Offshore wind and gas | Jan 2015 to Sep 2020 |
+Electricity prices in Europe are set per **bidding zone**, not per country. Germany and Luxembourg share one zone (`DE_LU`), Denmark has two (`DK_1`, `DK_2`), and Norway and Sweden have several each. The project compares zones with contrasting generation mixes. Zones are listed in a configuration file, so adding one needs no code change.
 
-## 3. Data sources and period
+## 3. Zones
 
-| Layer | Source | Period | Role |
+| Zone | Grid character | Role | Coverage |
 |---|---|---|---|
-| Batch history | Open Power System Data, hourly time series CSV | 2015 to 30 Sep 2020 | Historical baseline; pipeline development |
-| Recent and live data | ENTSO-E Transparency Platform (REST API) | Oct 2020 onwards | Gap to the present; scheduled pulls; full generation mix |
-| Weather | Open-Meteo archive API | Matches grid data period | Wind speed and solar radiation |
+| `DK_1` West Denmark | Very wind-heavy | Committed | 2015 to present |
+| Germany (`DE_AT_LU`, then `DE_LU`) | Wind, solar and coal; Europe's largest market | Committed | 2015 to present; price from the API (see 5.2) |
+| `IT_NORD` Northern Italy | Solar and gas | Committed | 2015 to present |
+| `NO_2` Southern Norway | Hydro-dominated price contrast | Committed | 2015 to present (no solar series; small wind) |
+| `GB_GBN` Great Britain | Offshore wind and gas | Stretch: historical comparison | 2015 to Sep 2020 unless ENTSO-E carries it later |
 
-ENTSO-E API access has been requested and is pending. Manual CSV download from the ENTSO-E website is the fallback.
+This replaces the earlier five-zone plan.
 
-## 4. Findings from inspecting the OPSD file
+## 4. Data sources and periods
 
-### 4.1 Structure and integrity
-- 50,401 rows x 300 columns, hourly, 2014-12-31 23:00 UTC to 2020-09-30 23:00 UTC (about 130 MB).
-- Timestamp integrity is clean: no duplicate timestamps and no missing hours. The local-time column handles daylight saving correctly. UTC is used as the master timestamp.
-- Only four kinds of variable exist per zone: actual load, day-ahead price, wind generation (total, onshore, offshore) and solar generation, plus forecasts, installed capacity and normalised profile columns for some zones. **There is no hydro, nuclear, coal or gas generation in this file.**
-- Consequence: from OPSD the renewable metric is the **wind + solar share of load** (variable renewable share), not the full renewable share. The complete generation mix comes from the ENTSO-E API.
+| Layer | Source | Period | Status |
+|---|---|---|---|
+| Batch history | Open Power System Data, hourly time series CSV | 2015 to 30 Sep 2020 | Downloaded and inspected |
+| Recent data | ENTSO-E Transparency Platform REST API (entsoe-py) | 30 Sep 2020 onwards; German price for the whole period | API access granted 12 Oct 2026; token in `.env`, never in git; test calls passed |
+| Weather | Open-Meteo archive API | Matches grid data period | Not yet pulled |
 
-### 4.2 Germany and Austria price series
-- `AT_price_day_ahead` is valid until 2018-10-02 21:00 UTC and `DE_LU_price_day_ahead` starts at 2018-09-30 23:00 UTC. They overlap for 47 hours, and the values differ in that overlap, as expected for two separate zones after the split.
-- Germany's national columns (`DE_load_actual_entsoe_transparency`, `DE_solar_generation_actual`, `DE_wind_generation_actual`) are complete for the whole period (0.0 to 0.2% missing), so only the **price** is split.
-- Plan: use the `AT` price column up to the October 2018 split and the `DE_LU` price after it. Stitched this way, German-area price is 0.12% missing. Before the split, Germany and Austria were believed to share one zone with Luxembourg; this must be cross-checked against ENTSO-E before relying on it.
-- Caveat: `DE_` national columns exclude Luxembourg, while `DE_LU` includes it.
+## 5. Integration rules
 
-### 4.3 Zone-specific observations
+### 5.1 OPSD to API handover
+- OPSD is treated as complete up to 22:00 UTC on 30 Sep 2020. Its final row (23:00 UTC) is only partly populated and has no prices.
+- The API is pulled from 30 Sep 2020 and takes precedence in the overlap.
+- Overlap hours are a consistency check. For DK_1 in September 2020, 719 overlapping price hours matched exactly. This is expected, because OPSD draws much of its data from ENTSO-E.
+- The API returns local time. Everything is converted to UTC immediately after ingestion.
+
+### 5.2 German price
+- The German price comes from the API for the whole period: joint zone `DE_AT_LU` until 21:00 UTC on 30 Sep 2018, then `DE_LU` from 22:00 UTC.
+- The OPSD Austrian column (`AT_price_day_ahead`) is **not** used as a German price. All its values are whole numbers, and it differed from the API joint-zone price by about 6.4 EUR/MWh on average over the 46 hours compared. (This replaces the earlier stitching idea.)
+- `DE_LU_price_day_ahead` in OPSD is empty at 22:00 UTC on 30 Sep 2018; the API fills it.
+- German load, wind and solar come from the OPSD national `DE_` columns, which exclude Luxembourg (0.0 to 0.2% missing).
+- The October 2018 split is flagged as a **regime break** in the German series.
+
+## 6. Findings from inspecting the OPSD file
+
+- 50,401 rows by 299 data columns, hourly, 2014-12-31 23:00 UTC to 2020-09-30 23:00 UTC. No duplicate or missing timestamps.
+- Only actual load, day-ahead price, wind (total, onshore, offshore) and solar exist per zone, plus forecasts, capacity and profiles for some zones. **No hydro, nuclear, coal or gas generation.**
+- So the OPSD renewable metric is the **variable renewable share (wind + solar) of load**. The full generation mix comes from the API (generation by production type) where available.
+
 | Zone | Observation |
 |---|---|
 | `DK_1` | Cleanest zone. 15 missing price hours. 539 negative-price hours in total. |
-| `DE` | Negative-price hours (DE_LU) rise from 27 in late 2018 to 211 in 2019 and 246 in Jan to Sep 2020. |
-| `IT_NORD` | Price never goes below 0.00. Wind is negligible (max 98 MW), so solar is its renewable signal. 136 missing price hours. |
-| `NO_2` | No solar column. Wind is small (max about 1.1 GW). 15 missing price hours. Hydro, its main source, is not in OPSD. |
-| `GB_GBN` | 111 missing price hours. Extreme values in Sept 2016 (up to 999). Two 24-hour stretches of exactly 0.0 on 10 and 14 January 2015, likely placeholders. Price currency to be checked in the OPSD documentation (likely GBP rather than EUR). |
+| Germany | Negative-price hours (`DE_LU`) rise from 27 in late 2018 to 211 in 2019 and 246 in Jan to Sep 2020. |
+| `IT_NORD` | Price never below 0.00. Wind negligible (max 98 MW), so solar is its renewable signal. 136 missing price hours. |
+| `NO_2` | No solar column. Wind small (max about 1.1 GW). Hydro, its main source, is not in OPSD. |
+| `GB_GBN` | 111 missing price hours. Spikes up to 999 in Sept 2016. Two 24-hour stretches of exactly 0.0 (10 and 14 Jan 2015), likely placeholders. Price currency to be verified (possibly GBP). |
 
-### 4.4 Columns excluded
-`HR_solar_generation_actual` (100% missing), `PL_solar_generation_actual` (91.7%), `PT_wind_generation_actual` (94.3%).
+Excluded columns: `HR_solar_generation_actual` (100% missing), `PL_solar_generation_actual` (91.7%), `PT_wind_generation_actual` (94.3%).
 
-## 5. Open items to verify
-- Whether Great Britain continues to report to ENTSO-E after 2020; if not, `GB_GBN` stays a historical comparison zone.
-- The GB price currency, and whether the 999 spikes and the 0.0 stretches are real or data artefacts.
-- That the stitched German price series is consistent with ENTSO-E data.
-- Completeness of ENTSO-E data for the selected zones from Oct 2020 onwards once API access is granted.
+## 7. Pipelines
 
-## 6. Environment
-- PostgreSQL 18.6 (local), database `grid_analytics`
+The project has two separate pipelines. The DEE pipeline produces the processed dataset; the EDA pipeline only reads from it. Diagrams: `dee_pipeline.png` and `eda_pipeline.png`.
+
+### 7.1 Data engineering (DEE) pipeline
+1. **Sources:** OPSD CSV (batch), ENTSO-E API (micro-batch: hourly load and generation, daily prices), Open-Meteo.
+2. **Ingestion:** Python scripts (requests, entsoe-py); zones from a config file; throttled to 6 to 7 requests per second with retries; raw files kept untouched.
+3. **Cleaning and validation:** UTC conversion; expected vs actual timestamps; duplicates and daylight-saving hours; outliers; OPSD vs API overlap; marker columns for filled values; quality report per series.
+4. **Storage:** PostgreSQL database `grid_analytics` with raw, clean and analytics tables.
+5. **Processing:** SQL aggregations for the KPIs in section 8.3.
+6. **Processed dataset:** one hourly table per zone in UTC with price, load, wind, solar, weather, quality and regime flags, and derived KPIs.
+
+Orchestration: Apache Airflow DAG (fallback: scheduled Python script). Spark is not needed (under 100,000 hourly rows per series). Optional, budget-capped S3 copy of raw files only if time allows.
+
+### 7.2 EDA pipeline
+1. **Processed dataset** (input from DEE).
+2. **Data understanding:** quality review, weather vs output plausibility, regime breaks.
+3. **Univariate:** distributions by zone and year; negative-price hours, mild vs deep.
+4. **Bivariate:** Spearman correlation; price vs residual load; outcomes by renewable-share band.
+5. **Multivariate:** regression with month-by-year effects and autocorrelation-robust errors; zone and period comparisons; benchmark check.
+6. **Insights and dashboard:** Power BI, three pages.
+
+## 8. Analysis approach
+
+### 8.1 Analytical questions
+1. What is the variable renewable share (wind + solar) by zone, hour and season?
+2. How is price distributed, and how does it change year to year?
+3. How does price relate to residual load, and is the relationship linear across renewable-share bands?
+4. When do negative-price hours occur (hour, weekday, residual load), and how often are they deeply negative?
+5. How does volatility differ by zone, and does it rise with renewable share?
+6. Do wind and solar earn less than the average price as their share rises (value factor)?
+7. Do these relationships differ before and after 2020, and around the 2018 German zone split?
+
+The earlier question "Do weather variables track wind and solar output?" is now a data-validation check, not an analytical question.
+
+### 8.2 Methods
+- **Spearman correlation**, because it is less distorted by price spikes.
+- **Renewable-share bands** (for example deciles of wind + solar share within each zone). The literature shows the effect is not linear [6], so outcomes are compared band by band, not only with a single slope.
+- **Regression** of price on wind, solar and load with **month-by-year fixed effects**, to absorb slow-moving costs such as gas and carbon prices that our sources lack. Standard errors are **autocorrelation-robust** (Newey-West type), because each hour depends on the previous ones.
+- **Volatility:** standard deviation of hourly prices within each day, compared by zone and share band. A GARCH model, as used in [7], is a stretch goal (`arch` package).
+- **Negative prices:** two thresholds, any negative and at or below -100 EUR/MWh, following [8]; conditions examined by hour, weekday and residual load. Negative prices stay in every sample (unlike [3]).
+- **Regime flags:** the October 2018 German zone split is marked and analysed as a break.
+
+### 8.3 KPIs (computed in SQL in the DEE pipeline)
+- Variable renewable share (wind + solar) of load
+- Average price and volatility
+- **Value factor** of wind and of solar: generation-weighted average price divided by the time-weighted average price, per zone and year. Computed only where the technology is material: wind for DK_1, Germany, NO_2 and GB; solar for Germany, IT_NORD and GB.
+- Negative-price hours: any, and at or below -100 EUR/MWh
+- Data completeness per series
+
+### 8.4 Validation
+- **Benchmark:** Keeley et al. [3] report a combined wind and solar effect of about -9.6 EUR/MWh on German prices for 2010 to 2017. Our German estimate for 2015 to 2017 should be in the same general range. This is a plausibility check, not a replication; the periods, controls and models differ.
+- **Consistency:** OPSD vs API overlap hours; weather vs output plausibility.
+- **Robustness:** results per zone and per period, with and without extreme hours.
+
+### 8.5 Stated limitations
+- No fuel or CO2 prices in our sources; month-by-year effects absorb slow-moving costs only partly.
+- The 2021 to 2022 gas price crisis confounds the before and after 2020 comparison.
+- OPSD starts in 2015, so 2010 to 2014 estimates cannot be reproduced.
+- Results describe associations, not causal effects.
+
+## 9. Out of scope
+
+- Machine-learning price models (as in [3]); this is an EDA project.
+- Distributional analysis of who gains and loses (as in [5]).
+- Causal claims.
+- Fuel and CO2 price data collection.
+- Spark and real-time streaming.
+
+## 10. Literature basis
+
+| Ref | Paper | What we take from it |
+|---|---|---|
+| [1] | Wiese et al. (2019), Open Power System Data | UTC convention; OPSD as batch source |
+| [2] | Hirth et al. (2018), ENTSO-E Transparency Platform review | Users must check data quality themselves |
+| [3] | Keeley et al. (2020), MPRA 102314 | Study we extend; benchmark; they excluded negative prices |
+| [4] | Würzburg et al. (2013), Energy Economics 40(S1) | Effect size depends on method, so we state ours |
+| [5] | Cludius et al. (2014), Energy Economics 44 | Size of the merit-order effect in Germany (about 6 EUR/MWh in 2010, 10 in 2012) |
+| [6] | Hirth (2013), Energy Economics 38 | Value factor; effect is not linear in share |
+| [7] | Ketterer (2014), Energy Economics 44 | Wind raises volatility; GARCH; regime changes matter |
+| [8] | Nicolosi (2010), Energy Policy 38(11) | Negative prices and their conditions; -100 EUR/MWh threshold |
+
+Full citations are in the Phase 1 deck (section 9).
+
+## 11. Open items to verify
+
+- Whether Great Britain is on ENTSO-E after 2020; if not, `GB_GBN` stays historical only.
+- GB price currency, and whether the 999 spikes and 0.0 stretches are real or artefacts.
+- Load and generation units (MW inferred from magnitudes) against the OPSD documentation.
+- ENTSO-E data completeness for each zone from Oct 2020 onwards.
+- Current ENTSO-E reuse terms.
+- Whether Keeley et al. (2020) has since been published in a journal.
+
+## 12. Environment
+
+- PostgreSQL 17 (local), database `grid_analytics`
 - Python virtual environment; packages pinned in `requirements.txt`
+- `.env` holds `DB_PASSWORD` and `ENTSOE_API_KEY` and is never committed; `data/` is excluded from git

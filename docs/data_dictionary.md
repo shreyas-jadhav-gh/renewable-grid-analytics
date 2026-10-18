@@ -1,0 +1,110 @@
+# Data Dictionary
+
+**Project:** Renewable Grid Integration and Price Volatility Analytics
+**Last updated:** 18 October 2026
+**Status:** OPSD source columns inspected; derived metrics and flags defined (section 7) after the literature review. ENTSO-E API and Open-Meteo raw fields will be added when those layers are built.
+
+## 1. Sources
+
+| Source | Content | Period used | Access |
+|---|---|---|---|
+| Open Power System Data (OPSD), time series package, hourly, single-index CSV | Load, day-ahead price, wind and solar generation per zone | 2014-12-31 23:00 UTC to 2020-09-30 23:00 UTC | Free download, https://data.open-power-system-data.org/ |
+| ENTSO-E Transparency Platform, Restful API | Load, generation by production type, day-ahead prices | From 30 Sep 2020; German price for the whole period | Free, token granted 12 Oct 2026 |
+| Open-Meteo, archive API | Wind speed, solar radiation | Matches grid data period | Free, no key for non-commercial use |
+
+## 2. File overview (OPSD)
+
+- 50,401 rows by 299 data columns, plus the timestamp index
+- Hourly resolution, timestamps in UTC (`utc_timestamp`); a local-time column `cet_cest_timestamp` is also present
+- One row per hour, no duplicate timestamps and no missing timestamps (checked)
+- The final row (2020-09-30 23:00 UTC) is only partly populated: 66 of 299 columns
+- Many columns are not used by this project (other countries, TSO sub-areas, forecasts, capacity, profiles)
+
+## 3. Column naming convention
+
+`<ZONE>_<measure>` where the zone prefix is the bidding zone or country code.
+
+| Measure suffix | Meaning | Unit |
+|---|---|---|
+| `price_day_ahead` | Day-ahead spot price for that hour | EUR/MWh (GB: currency to be verified) |
+| `load_actual_entsoe_transparency` | Actual total electricity consumption | MW |
+| `solar_generation_actual` | Actual solar generation | MW |
+| `wind_generation_actual` | Actual total wind generation (onshore plus offshore) | MW |
+| `wind_onshore_generation_actual` | Actual onshore wind generation | MW |
+| `wind_offshore_generation_actual` | Actual offshore wind generation | MW |
+
+Load and generation units are inferred from magnitudes (for example Germany's load averages about 55,000, which corresponds to about 55 GW). Confirm against the OPSD column documentation before publishing. The EUR/MWh unit for DK_1 prices is supported by an exact match with the ENTSO-E API for September 2020.
+
+## 4. Series used in this project
+
+| Zone | Column | Min | Max | Mean | Empty cells % |
+|---|---|---|---|---|---|
+| DK_1 | `DK_1_price_day_ahead` | -58.80 | 200.04 | 31.3 | 0.03 |
+| DK_1 | `DK_1_load_actual_entsoe_transparency` | 1,201.30 | 6,711.91 | 2,273.6 | 0.01 |
+| DK_1 | `DK_1_solar_generation_actual` | 0.00 | 726.71 | 69.1 | 0.02 |
+| DK_1 | `DK_1_wind_generation_actual` | 1.22 | 7,107.49 | 1,293.4 | 0.01 |
+| Germany | `DE_LU_price_day_ahead` (starts Oct 2018) | -90.01 | 200.04 | 35.8 | 65.20 |
+| Germany | `DE_load_actual_entsoe_transparency` | 31,307 | 77,549 | 55,492.5 | 0.00 |
+| Germany | `DE_solar_generation_actual` | 0 | 32,947 | 4,566.0 | 0.21 |
+| Germany | `DE_wind_generation_actual` | 135 | 46,064 | 11,552.2 | 0.15 |
+| IT_NORD | `IT_NORD_price_day_ahead` | 0.00 | 206.12 | 50.0 | 0.27 |
+| IT_NORD | `IT_NORD_load_actual_entsoe_transparency` | 7,541 | 31,508 | 18,361.0 | 0.01 |
+| IT_NORD | `IT_NORD_solar_generation_actual` | 0 | 4,808 | 793.6 | 0.08 |
+| IT_NORD | `IT_NORD_wind_onshore_generation_actual` | 0 | 98 | 10.7 | 0.12 |
+| NO_2 | `NO_2_price_day_ahead` | -0.09 | 114.70 | 28.2 | 0.03 |
+| NO_2 | `NO_2_load_actual_entsoe_transparency` | 2,459.71 | 11,761.26 | 4,047.8 | 0.37 |
+| NO_2 | `NO_2_wind_onshore_generation_actual` | 0.00 | 1,118.57 | 172.8 | 0.30 |
+| GB_GBN (stretch) | `GB_GBN_price_day_ahead` | -38.80 | 999.00 | 43.4 | 0.22 |
+| GB_GBN (stretch) | `GB_GBN_load_actual_entsoe_transparency` | 511 | 57,388 | 34,920.9 | 0.01 |
+| GB_GBN (stretch) | `GB_GBN_solar_generation_actual` | 0 | 9,544 | 1,184.9 | 0.11 |
+| GB_GBN (stretch) | `GB_GBN_wind_generation_actual` | 0 | 13,956 | 4,512.8 | 0.08 |
+
+Statistics are over the whole file, 2015 to September 2020.
+
+## 5. Sample rows (UTC, 15 July 2019)
+
+| utc_timestamp | DK_1 price | DK_1 load | DK_1 wind | DE load | DE solar | DE wind | IT_NORD solar |
+|---|---|---|---|---|---|---|---|
+| 2019-07-15 10:00 | 39.02 | 2,505.29 | 793.33 | 66,294 | 15,457 | 7,875 | 928 |
+| 2019-07-15 11:00 | 39.00 | 2,511.82 | 633.45 | 65,452 | 16,091 | 8,875 | 1,155 |
+| 2019-07-15 12:00 | 37.93 | 2,461.49 | 910.85 | 64,143 | 16,246 | 9,861 | 1,473 |
+| 2019-07-15 13:00 | 37.78 | 2,393.65 | 725.32 | 63,048 | 15,521 | 10,631 | 1,389 |
+
+## 6. Known data-quality issues
+
+| Issue | Evidence | Planned handling |
+|---|---|---|
+| Final OPSD row partly empty | 66 of 299 columns populated at 2020-09-30 23:00 UTC; no price columns populated | Treat OPSD as complete to 22:00 UTC and take later hours from the API |
+| Series end at different hours | Most end at 22:00 UTC; some load and wind series run to 23:00; solar series end between 15:00 and 17:00 | Pull the API from 30 Sep 2020 and let it take precedence in the overlap |
+| Germany price split | Austria price ends 2018-10-02 21:00 UTC; Germany-Luxembourg starts 2018-09-30 23:00 UTC; the API shows the joint zone `DE_AT_LU` ending at 21:00 UTC and `DE_LU` starting at 22:00 UTC on 30 Sep 2018 | Use the API for the German price over the whole period, described as a two-zone series |
+| OPSD Austria price differs from the joint-zone price | All values in `AT_price_day_ahead` are whole numbers; the mean absolute difference from the API joint-zone price was about 6.4 EUR/MWh over 46 hours | Do not use the OPSD Austrian column as a German price |
+| One-hour gap at the zone boundary | `DE_LU_price_day_ahead` is empty at 22:00 UTC on 30 Sep 2018 while the API has a value | Fill from the API |
+| GB price outliers and placeholders | Maximum 999.00; two 24-hour stretches of exactly 0.0 in January 2015 | Flag in the quality report; verify against the OPSD documentation |
+| GB load minimum looks implausible | Minimum 511 MW against a mean of about 34,900 MW | Flag as an outlier and investigate |
+| Small night-time solar values | GB solar shows 1 to 2 MW at 01:00 to 03:00 UTC in June 2018 | Add a sanity check for solar output when the sun is down |
+| IT_NORD never prices below zero | Minimum price 0.00 | Report as an observation; cause not verified |
+| Technologies too small for a value factor | IT_NORD wind max 98 MW; NO_2 has no solar series; DK_1 solar small | Compute value factors only where the technology is material (section 7) |
+| API returns local time | ENTSO-E timestamps carry the zone's UTC offset | Convert to UTC immediately after ingestion |
+| API and OPSD prices identical in September 2020 | 719 overlapping hours for DK_1, maximum difference 0.0 | Expected, since OPSD draws much of its data from ENTSO-E; this tests OPSD's processing, not ENTSO-E's accuracy |
+
+## 7. Derived metrics and flags (analytics layer)
+
+Computed in SQL in the DEE pipeline and stored in the analytics tables. All are planned; none has been computed yet.
+
+| Field | Definition | Unit | Basis |
+|---|---|---|---|
+| `residual_load` | load minus wind minus solar | MW | Standard way to relate price to renewables |
+| `vre_share` | (wind + solar) / load | fraction | OPSD has no hydro, so this is the variable renewable share, not the full renewable share |
+| `share_band` | decile of `vre_share` within each zone | 1 to 10 | Effect is not linear in share [6] |
+| `value_factor_wind`, `value_factor_solar` | generation-weighted average price / time-weighted average price, per zone and year | ratio | Hirth (2013) [6]; only where the technology is material: wind for DK_1, DE, NO_2, GB; solar for DE, IT_NORD, GB |
+| `daily_volatility` | standard deviation of the 24 hourly prices of a UTC day | EUR/MWh | Volatility as an outcome [7] |
+| `is_negative` | price < 0 | flag | Negative prices kept in every sample |
+| `is_deep_negative` | price <= -100 | flag | Threshold used in Nicolosi (2010) [8] |
+| `hour_utc`, `weekday`, `month`, `year` | calendar fields from `utc_timestamp` | | Conditions for negative prices; month-by-year effects |
+| `price_zone` | `DE_AT_LU` before 22:00 UTC 30 Sep 2018, `DE_LU` after | label | Regime flag for the German split |
+| `source` | `OPSD` or `API` | label | Provenance of each value |
+| `is_filled` | value filled or interpolated by the pipeline | flag | Marker columns, following OPSD practice [1] |
+
+## 8. Licensing and reuse
+
+Access to ENTSO-E data is free of charge under Regulation (EU) No 543/2013. Terms for reuse have varied over time, so the current Terms and Conditions must be read and cited. OPSD notes that most of its source data is not under an open licence. The repository is private, and raw data files are excluded from version control.
