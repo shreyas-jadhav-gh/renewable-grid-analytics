@@ -57,8 +57,12 @@ Sources:
 
 Integration rules:
 - Where OPSD and the API overlap, the API wins; the overlap is a consistency check (DK_1 Sep 2020: 719/719 matched).
-- Since 2025-10-01 prices (and some load series) are 15-minute: keep raw, average to hourly in the clean layer,
-  record the original resolution in `mtu_minutes`.
+- Resolution varies by zone and day; it is not one date. Day-ahead prices (and some load series) are 15-minute from
+  2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (with some days published hourly again), and from
+  2025-09-30 22:00 UTC in DE_LU and DK_1. Code must use `resolution_minutes` per row, never a date. Before
+  2025-09-30 22:00 UTC the 15-minute values of IT_NORD and NO_2 are hourly prices repeated four times (all four
+  quarter-hours identical in every checked hour). Keep raw, average to hourly in the clean layer, record the original
+  resolution in `mtu_minutes`.
 
 ## Architecture
 
@@ -88,7 +92,8 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
 - Fill only gaps of up to 2 hours, by interpolation, and mark them (`is_filled`).
 - Never delete suspect data. Flag it (rule flags, plus Isolation Forest `anomaly_score` / `is_anomaly`) for a person
   to review. Every run writes a quality report per series.
-- Regime flags: German zone split (2018-09-30 22:00 UTC), 15-minute prices (delivery from 1 Oct 2025 = 2025-09-30 22:00 UTC).
+- Regime flags: German zone split (2018-09-30 22:00 UTC); price resolution per row (`resolution_minutes`; the quarter-hours
+  differ within the hour in all four zones only from 2025-09-30 22:00 UTC, see Integration rules).
 - Known issues: OPSD has no hydro/nuclear/fossil generation (so the share is wind + solar only); IT_NORD prices never
   go negative and its wind is negligible; NO_2 has no solar series; GB prices have spikes up to 999 and two 24-hour
   runs of zeros, currency unconfirmed.

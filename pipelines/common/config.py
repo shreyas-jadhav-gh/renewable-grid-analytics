@@ -73,6 +73,26 @@ def _parse_sequence(zone_id: str, value: Any) -> int | None:
     return value
 
 
+def _parse_ignore_sequences(zone_id: str, value: Any, sequence: Any) -> tuple[int, ...]:
+    """Read the optional per-area `ignore_sequences` list (whole numbers >= 1, no repeats).
+
+    Why strict: this list lets the loader drop rows, so a typo must not silently drop the wrong
+    series. It may not contain the area's own `sequence`, which is the one being kept.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"Zone {zone_id}: ignore_sequences must be a non-empty list of whole numbers, got {value!r}")
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+            raise ValueError(f"Zone {zone_id}: ignore_sequences entries must be whole numbers >= 1, got {item!r}")
+    if len(set(value)) != len(value):
+        raise ValueError(f"Zone {zone_id}: ignore_sequences lists a sequence twice: {value!r}")
+    if sequence in value:
+        raise ValueError(f"Zone {zone_id}: sequence {sequence} cannot also be in ignore_sequences")
+    return tuple(value)
+
+
 def _parse_opsd_measures(zone_id: str, value: Any) -> Mapping[str, str]:
     """Validate a zone's measure -> OPSD column mapping.
 
@@ -103,6 +123,9 @@ class AreaWindow:
     end: datetime | None
     # ENTSO-E auction sequence to request (classificationSequence position); None = send no filter.
     sequence: int | None = None
+    # Sequences the loader may drop from an answer, but only after proving they only repeat the kept
+    # series (see entsoe_prices.drop_ignored_sequences). Empty = none are tolerated.
+    ignore_sequences: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -170,7 +193,11 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
             opsd_measures=_parse_opsd_measures(z["id"], z.get("opsd_measures")),
             entsoe_areas=tuple(
                 AreaWindow(
-                    a["area"], parse_utc(a["start"]), _parse_optional_utc(a["end"]), _parse_sequence(z["id"], a.get("sequence"))
+                    a["area"],
+                    parse_utc(a["start"]),
+                    _parse_optional_utc(a["end"]),
+                    _parse_sequence(z["id"], a.get("sequence")),
+                    _parse_ignore_sequences(z["id"], a.get("ignore_sequences"), a.get("sequence")),
                 )
                 for a in z["entsoe_areas"]
             ),

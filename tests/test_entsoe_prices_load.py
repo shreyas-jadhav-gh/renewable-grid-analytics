@@ -281,3 +281,115 @@ def test_other_sequence_in_the_answer_fails_even_when_one_was_requested(tmp_path
 def test_a_single_matching_sequence_is_accepted(conn: Connection, tmp_path: Path) -> None:
     report = ep.load_chunk(FakeClient(xml("single_sequence_1.xml")), begin_on(conn), CHUNK_SEQ1, raw_dir=tmp_path, table=TEMP)
     assert report.status == "ok" and report.rows == 22
+
+
+# ---------- ignorable sequences ----------
+
+CHUNK_IGN = ep.Chunk("DK_1", "DK_1", utc(2020, 9, 15), utc(2020, 9, 16), ignore_sequences=(2,))
+
+
+def rows_of(name: str):
+    return ep.parse_price_document((FIXTURES / name).read_bytes()).rows
+
+
+def test_only_dk_1_chunks_carry_ignore_sequences() -> None:
+    chunks, _ = ep.plan_chunks(load_zones(), now=NOW)
+    assert {c.area for c in chunks if c.ignore_sequences} == {"DK_1"}
+    assert all(c.ignore_sequences == (2,) for c in chunks if c.area == "DK_1")
+
+
+def test_values_that_repeat_the_kept_series_are_dropped() -> None:
+    kept, dropped, max_diff = ep.drop_ignored_sequences(CHUNK_IGN, rows_of("ignored_sequence_ok.xml"))
+    assert (dropped, len(kept)) == (24, 24)
+    assert kept["series_key"].unique().tolist() == ["A62|A01|-|EUR|MWH|A01"]
+    assert max_diff == pytest.approx(0.004)
+
+
+def test_a_value_further_than_the_tolerance_fails() -> None:
+    with pytest.raises(ep.IgnoredSequenceMismatchError, match=r"more than 0\.005 \(max 0\.0060 at 2020-09-15T04:00Z\)"):
+        ep.drop_ignored_sequences(CHUNK_IGN, rows_of("ignored_sequence_too_different.xml"))
+
+
+def test_a_dropped_timestamp_missing_from_the_kept_series_fails() -> None:
+    with pytest.raises(ep.IgnoredSequenceMismatchError, match=r"1 values .* no kept value .*\(first: 2020-09-15T21:00Z\)"):
+        ep.drop_ignored_sequences(CHUNK_IGN, rows_of("ignored_sequence_extra_timestamp.xml"))
+
+
+def test_without_ignore_sequences_nothing_is_dropped() -> None:
+    rows = rows_of("ignored_sequence_ok.xml")
+    kept, dropped, _ = ep.drop_ignored_sequences(CHUNK, rows)
+    assert dropped == 0 and len(kept) == len(rows) == 48
+
+
+def test_a_third_sequence_still_fails_even_when_two_is_ignorable() -> None:
+    parsed = ep.ParseResult(rows=rows_of("a01_hourly_24.xml"), sequences={"-", "2", "3"})
+    with pytest.raises(ep.UnexpectedSequenceError, match=r"\['-', '3'\]"):
+        ep.check_sequences(CHUNK_IGN, parsed)
+
+
+def test_load_chunk_drops_the_ignored_series_and_reports_it(conn: Connection, tmp_path: Path) -> None:
+    report = ep.load_chunk(FakeClient(xml("ignored_sequence_ok.xml")), begin_on(conn), CHUNK_IGN, raw_dir=tmp_path, table=TEMP)
+    assert (report.status, report.rows, report.n_series) == ("ok", 22, 1)
+    assert "dropped 24" in report.message
+    assert {r[0] for r in conn.execute(text(f"SELECT DISTINCT series_key FROM {TEMP}"))} == {"A62|A01|-|EUR|MWH|A01"}
+    saved = next(tmp_path.rglob("*.xml")).read_bytes()
+    assert saved == (FIXTURES / "ignored_sequence_ok.xml").read_bytes()  # raw file still holds both series
+
+
+@pytest.mark.parametrize(
+    ("fixture", "expected"),
+    [("ignored_sequence_too_different.xml", "more than 0.005"), ("ignored_sequence_extra_timestamp.xml", "no kept value")],
+)
+def test_load_chunk_fails_without_writing_when_the_proof_fails(tmp_path: Path, fixture: str, expected: str) -> None:
+    report = ep.load_chunk(FakeClient(xml(fixture)), FakeConn().begin, CHUNK_IGN, raw_dir=tmp_path, table=TEMP)
+    assert report.status == "failed" and "IgnoredSequenceMismatchError" in report.message and expected in report.message
+
+
+def test_the_same_document_fails_when_the_area_does_not_allow_ignoring(tmp_path: Path) -> None:
+    report = ep.load_chunk(FakeClient(xml("ignored_sequence_ok.xml")), FakeConn().begin, CHUNK, raw_dir=tmp_path, table=TEMP)
+    assert report.status == "failed" and "UnexpectedSequenceError" in report.message
+
+
+# ---------- CLI exit code ----------
+
+
+class _Engine:
+    begin = None  # never used: the chunks below stop before any write
+
+    def dispose(self) -> None:
+        pass
+
+
+def _patch_main(monkeypatch: pytest.MonkeyPatch, client: FakeClient, raw_dir: Path) -> None:
+    original = ep.load_chunk
+    monkeypatch.setattr(ep, "EntsoeClient", lambda: client)
+    monkeypatch.setattr(ep.db, "apply_sql_file", lambda *a, **k: None)
+    monkeypatch.setattr(ep.db, "get_engine", lambda: _Engine())
+    monkeypatch.setattr(ep, "load_chunk", lambda c, b, chunk: original(c, b, chunk, raw_dir=raw_dir))
+
+
+ARGS = ["--zone", "DK_1", "--start", "2020-09-01", "--end", "2020-09-02"]
+
+
+def test_main_returns_1_when_a_chunk_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_main(monkeypatch, FakeClient(EntsoeError("ENTSO-E request failed (HTTP 500)")), tmp_path)
+    assert ep.main(ARGS) == 1
+
+
+def test_main_returns_0_when_nothing_fails_even_if_the_answer_is_empty(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _patch_main(monkeypatch, FakeClient(xml("no_matching_data.xml", status=200, empty=True)), tmp_path)
+    assert ep.main(ARGS) == 0
+
+
+def test_two_fetches_in_the_same_clock_tick_get_different_raw_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    class FrozenDatetime(ep.datetime):
+        @classmethod
+        def now(cls, tz=None):  # the clock never moves, like two calls inside one Windows clock tick
+            return cls(2026, 11, 1, 12, 0, 0, 123456, tzinfo=tz)
+
+    monkeypatch.setattr(ep, "datetime", FrozenDatetime)
+    for _ in range(2):
+        report = ep.load_chunk(FakeClient(xml("no_matching_data.xml", 200, True)), FakeConn().begin, CHUNK, raw_dir=tmp_path, table=TEMP)
+        assert report.status == "empty"  # saved fine, and nothing to write
+    names = sorted(p.name for p in tmp_path.rglob("*.xml"))
+    assert names == ["2020-09__20261101T120000123456Z.xml", "2020-09__20261101T120000123457Z.xml"]

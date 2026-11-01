@@ -63,6 +63,13 @@ class UnexpectedSequenceError(PriceParseError):
     """The answer holds auction sequences we did not ask for, so we would load a non-SDAC price."""
 
 
+class IgnoredSequenceMismatchError(PriceParseError):
+    """A sequence we were allowed to drop is not just a repeat of the kept series, so it is not dropped."""
+
+# An ignored sequence may differ from the kept series by at most this much (EUR/MWh): float32 noise is ~1e-5.
+IGNORED_SEQUENCE_TOLERANCE = 0.005
+
+
 @dataclass
 class ParseResult:
     """Rows of one document plus what the parser noticed, so the loader can log it per month."""
@@ -228,6 +235,7 @@ class Chunk:
     start: datetime
     end: datetime
     sequence: int | None = None  # auction sequence to request; None = no filter (from zones.yaml)
+    ignore_sequences: tuple[int, ...] = ()  # sequences that may be dropped after the repeat check (zones.yaml)
 
     @property
     def month(self) -> str:
@@ -280,7 +288,7 @@ def plan_chunks(
             if end is not None:
                 hi = min(hi, end)
             if lo < hi:
-                chunks += [Chunk(zone.id, window.area, a, b, window.sequence) for a, b in split_months(lo, hi)]
+                chunks += [Chunk(zone.id, window.area, a, b, window.sequence, window.ignore_sequences) for a, b in split_months(lo, hi)]
     return chunks, skipped
 
 
@@ -292,18 +300,56 @@ def check_sequences(chunk: Chunk, parsed: ParseResult) -> None:
     other sequence in the answer is an error (a document with no sequence element is accepted).
     """
     where = f"{chunk.area} {chunk.month}"
+    present = parsed.sequences - {str(s) for s in chunk.ignore_sequences}  # ignorable ones are judged later
     if chunk.sequence is None:
-        if len(parsed.sequences) > 1:
+        if len(present) > 1:
             raise UnexpectedSequenceError(
-                f"{where}: the answer has {len(parsed.sequences)} sequences {sorted(parsed.sequences)} but no "
+                f"{where}: the answer has {len(present)} sequences {sorted(present)} but no "
                 f"`sequence:` is set for this area in zones.yaml; nothing loaded"
             )
         return
-    other = parsed.sequences - {str(chunk.sequence), "-"}
+    other = present - {str(chunk.sequence), "-"}
     if other:
         raise UnexpectedSequenceError(
             f"{where}: sequence {chunk.sequence} was requested but the answer also has {sorted(other)}; nothing loaded"
         )
+
+
+def drop_ignored_sequences(chunk: Chunk, rows: pd.DataFrame) -> tuple[pd.DataFrame, int, float]:
+    """Drop rows of the chunk's `ignore_sequences` and return (kept rows, rows dropped, max |difference|).
+
+    Why a proof and not a plain filter: a dropped series is only harmless if it merely repeats the kept
+    one. Every dropped row must have a kept row at the same timestamp and resolution, and the values
+    must agree within IGNORED_SEQUENCE_TOLERANCE; otherwise IgnoredSequenceMismatchError, and the
+    chunk fails with nothing written.
+    """
+    if not chunk.ignore_sequences:
+        return rows, 0, 0.0
+    sequence = rows["series_key"].str.split("|").str[2]
+    is_ignored = sequence.isin([str(s) for s in chunk.ignore_sequences])
+    dropped, kept = rows[is_ignored], rows[~is_ignored]
+    if dropped.empty:
+        return rows, 0, 0.0
+    where = f"{chunk.area} {chunk.month}"
+    keys = ["utc_timestamp", "resolution_minutes"]
+    joined = dropped.merge(kept[[*keys, "value"]], on=keys, how="left", suffixes=("", "_kept"))
+    absent = joined["value_kept"].isna()
+    if absent.any():
+        first = joined.loc[absent, "utc_timestamp"].min()
+        raise IgnoredSequenceMismatchError(
+            f"{where}: {int(absent.sum())} values of ignored sequence(s) {list(chunk.ignore_sequences)} have no kept value "
+            f"at the same timestamp (first: {first:%Y-%m-%dT%H:%MZ}); nothing loaded"
+        )
+    diff = (joined["value"] - joined["value_kept"]).abs().round(9)
+    too_far = diff > IGNORED_SEQUENCE_TOLERANCE
+    if too_far.any():
+        worst = joined.loc[diff.idxmax()]
+        raise IgnoredSequenceMismatchError(
+            f"{where}: {int(too_far.sum())} values of ignored sequence(s) {list(chunk.ignore_sequences)} differ from the kept "
+            f"series by more than {IGNORED_SEQUENCE_TOLERANCE} (max {diff.max():.4f} at {worst['utc_timestamp']:%Y-%m-%dT%H:%MZ}); "
+            f"nothing loaded"
+        )
+    return kept, len(dropped), float(diff.max())
 
 
 def price_params(area: str, sequence: int | None = None) -> dict[str, str | int]:
@@ -417,13 +463,19 @@ def load_chunk(
         response: RawResponse = client.fetch(
             price_params(chunk.area, chunk.sequence), chunk.start - REQUEST_PADDING, chunk.end + REQUEST_PADDING
         )
-        path = save_raw(response.content, raw_path(chunk, fetched_at, raw_dir))  # raw first, then parse
+        path = raw_path(chunk, fetched_at, raw_dir)
+        while path.exists():  # the Windows clock ticks in ~15 ms steps: never reuse (or overwrite) a name
+            fetched_at += timedelta(microseconds=1)
+            path = raw_path(chunk, fetched_at, raw_dir)
+        save_raw(response.content, path)  # raw first, then parse
         parsed = parse_price_document(response.content)
         check_sequences(chunk, parsed)
-        inside = (parsed.rows["utc_timestamp"] >= pd.Timestamp(chunk.start)) & (
-            parsed.rows["utc_timestamp"] < pd.Timestamp(chunk.end)
+        kept_rows, n_dropped, max_diff = drop_ignored_sequences(chunk, parsed.rows)
+        inside = (kept_rows["utc_timestamp"] >= pd.Timestamp(chunk.start)) & (
+            kept_rows["utc_timestamp"] < pd.Timestamp(chunk.end)
         )
-        rows = parsed.rows[inside]
+        rows = kept_rows[inside]
+        note = f"(dropped {n_dropped} ignored-sequence values, max diff {max_diff:.1e})" if n_dropped else ""
         if rows.empty:
             logger.warning("%s %s: no rows in the answer; existing rows are kept", chunk.area, chunk.month)
             return ChunkReport(chunk, "empty", n_series=parsed.n_timeseries, message="(existing rows kept)")
@@ -443,6 +495,7 @@ def load_chunk(
         missing=parsed.missing_positions,
         currencies="/".join(sorted(rows["currency"].unique())),
         n_series=rows["series_key"].nunique(),
+        message=note,
     )
 
 

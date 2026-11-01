@@ -79,6 +79,7 @@ Statistics are over the whole file, 2015 to September 2020.
 | Germany price split | Austria price ends 2018-10-02 21:00 UTC; Germany-Luxembourg starts 2018-09-30 23:00 UTC; the API shows the joint zone `DE_AT_LU` ending at 21:00 UTC and `DE_LU` starting at 22:00 UTC on 30 Sep 2018 | Use the API for the German price over the whole period, described as a two-zone series |
 | OPSD Austria price differs from the joint-zone price | All values in `AT_price_day_ahead` are whole numbers; the mean absolute difference from the API joint-zone price was about 6.4 EUR/MWh over 46 hours | Do not use the OPSD Austrian column as a German price |
 | One-hour gap at the zone boundary | `DE_LU_price_day_ahead` is empty at 22:00 UTC on 30 Sep 2018 while the API has a value | Fill from the API |
+| No German day-ahead price for 1 to 4 January 2015 | ENTSO-E day-ahead prices for `DE_AT_LU` start at 2015-01-04 23:00 UTC, so 95 hours (2015-01-01 00:00 to 2015-01-04 22:00 UTC) have no value. The January 2015 request returned data from that point on, so this is a source gap, not a loader gap | Leave empty and flag in the quality report; it is longer than the 2-hour fill limit, so no interpolation |
 | Luxembourg in German load (possible break at the OPSD to API handover) | OPSD `DE_` load, wind and solar are national columns and exclude Luxembourg (scope 5.2); API load for the `DE_LU` zone includes it. Not yet measured | Compare the two series over the September 2020 overlap when load ingestion is built, then decide: use a different API area for German load, or flag the step as a regime break. Noted in `config/zones.yaml` |
 | GB price outliers and placeholders | Maximum 999.00; two 24-hour stretches of exactly 0.0 in January 2015 | Flag in the quality report; verify against the OPSD documentation |
 | GB load minimum looks implausible | Minimum 511 MW against a mean of about 34,900 MW | Flag as an outlier and investigate |
@@ -86,7 +87,7 @@ Statistics are over the whole file, 2015 to September 2020.
 | IT_NORD never prices below zero | Minimum price 0.00 | Report as an observation; cause not verified |
 | Technologies too small for a value factor | IT_NORD wind max 98 MW; NO_2 has no solar series; DK_1 solar small | Compute value factors only where the technology is material (section 7) |
 | API returns local time | ENTSO-E timestamps carry the zone's UTC offset | Convert to UTC immediately after ingestion |
-| Mixed resolution from Oct 2025 | SDAC day-ahead prices are 15-minute for delivery from 1 Oct 2025; some load series are 15-minute | Keep raw values; average to hourly in the clean layer; record `mtu_minutes` |
+| Mixed resolution, varying by zone and day | Day-ahead prices (and some load series) are 15-minute from 2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (with some days published hourly again) and from 2025-09-30 22:00 UTC in DE_LU and DK_1. Before 2025-09-30 22:00 UTC the 15-minute values of IT_NORD and NO_2 are hourly prices repeated four times (all four quarter-hours identical in every checked hour) | Use `resolution_minutes` per row, never a date. Keep raw values; average to hourly in the clean layer; record `mtu_minutes` |
 | API and OPSD prices identical in September 2020 | 719 overlapping hours for DK_1, maximum difference 0.0 | Expected, since OPSD draws much of its data from ENTSO-E; this tests OPSD's processing, not ENTSO-E's accuracy |
 
 ## 7. Derived metrics and flags (analytics layer)
@@ -103,7 +104,7 @@ Computed in SQL in the DEE pipeline and stored in the analytics tables. All are 
 | `is_negative` | price < 0 | flag | Negative prices kept in every sample |
 | `is_deep_negative` | price <= -100 | flag | Threshold used in Nicolosi (2010) [8] |
 | `hour_utc`, `weekday`, `month`, `year` | calendar fields from `utc_timestamp` | | Conditions for negative prices; month-by-year effects |
-| `mtu_minutes` | resolution of the source value before hourly averaging: 60, or 15 for day-ahead prices from 1 Oct 2025 (SDAC 15-minute go-live) | minutes | Regime flag; hourly averages hide variation within the hour |
+| `mtu_minutes` | resolution of the source value before hourly averaging: 60, or 15 where the source publishes 15-minute values (taken from `resolution_minutes` per row; the start differs by zone, see known issues). Early IT_NORD and NO_2 values with 15 are hourly prices repeated four times | minutes | Regime flag; hourly averages hide variation within the hour |
 | `price_zone` | `DE_AT_LU` before 22:00 UTC 30 Sep 2018, `DE_LU` after | label | Regime flag for the German split |
 | `source` | `OPSD` or `API` | label | Provenance of each value |
 | `is_filled` | value filled or interpolated by the pipeline | flag | Marker columns, following OPSD practice [1] |

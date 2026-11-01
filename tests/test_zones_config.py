@@ -155,3 +155,29 @@ def test_sequence_must_be_a_whole_number_of_at_least_one(tmp_path: Path, bad: st
     f.write_text(_zones_text_with("        sequence: 1\n", f"        sequence: {bad}\n"), encoding="utf-8")
     with pytest.raises(ValueError, match="sequence must be a whole number"):
         load_zones(f)
+
+
+def test_ignore_sequences_is_set_only_on_the_dk_1_window() -> None:
+    cfg = load_zones()
+    ignored = {(z.id, a.area): a.ignore_sequences for z in cfg.zones for a in z.entsoe_areas}
+    assert ignored[("DK_1", "DK_1")] == (2,)
+    assert [k for k, v in ignored.items() if v] == [("DK_1", "DK_1")]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ['"2"', "[]", "[0]", '["2"]', "[2, 2]", "[true]", "2"],
+    ids=["string", "empty-list", "zero", "string-item", "repeated", "bool-item", "bare-number"],
+)
+def test_ignore_sequences_must_be_a_list_of_whole_numbers(tmp_path: Path, bad: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("        ignore_sequences: [2]", f"        ignore_sequences: {bad}"), encoding="utf-8")
+    with pytest.raises(ValueError, match="ignore_sequences"):
+        load_zones(f)
+
+
+def test_the_kept_sequence_cannot_also_be_ignored(tmp_path: Path) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("        sequence: 1", "        sequence: 1\n        ignore_sequences: [1]"), encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot also be in ignore_sequences"):
+        load_zones(f)

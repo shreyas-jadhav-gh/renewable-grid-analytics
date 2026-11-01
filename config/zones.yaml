@@ -47,6 +47,11 @@ zones:
       - area: DK_1
         start: "2015-01-01T00:00:00Z"
         end: null
+        # From Jan 2026 some days also carry a TimeSeries with sequence 2. In the 8,540 values loaded
+        # for 2026-01..2026-11 it repeats the unsequenced (main) series up to float32 noise (max 2.7e-5).
+        # The loader drops sequence 2 only if every dropped value is within 0.005 EUR/MWh of the kept
+        # series at the same timestamp and every dropped timestamp exists there; otherwise the chunk fails.
+        ignore_sequences: [2]
     start: "2015-01-01T00:00:00Z"   # OPSD's own first row is 2014-12-31T23:00:00Z
     end: null
 
