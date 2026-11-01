@@ -1,0 +1,150 @@
+# Renewable Grid Integration and Price Volatility Analytics
+
+M.Tech AIML capstone (Data Engineering Essentials + EDA), Project ID 7, SIT Pune. Phase 1 proposal submitted 31 Oct 2026.
+Final demo and viva: **19 Nov 2026**. Owner of this repo: Shreyas Jadhav.
+
+Goal: build an automated pipeline that turns public European power data into one quality-checked hourly table per
+bidding zone, then use it to study how wind and solar relate to price level, volatility, negative prices and value factors.
+
+## How to work with me
+
+- I am learning. Before writing code, give a short plan (use plan mode for anything bigger than one small file).
+- Explain new concepts in plain words, in 2-4 sentences, the first time they come up.
+- One small step at a time: one module or one function per change. Run it and show me the real output.
+- Never say something works unless you ran it in this session. If you could not run it, say so.
+- Ask before installing any package or tool. Python packages go into `.venv` only, and add them to `requirements.txt`.
+- Do not commit or push unless I ask. When a step is done, suggest a short commit message.
+- If a task would change a locked decision below, stop and ask first.
+
+## Environment (Windows laptop, 16 GB RAM)
+
+- Shells: PowerShell 5.1 and Git Bash. Repo: `C:\EDA_DEE_Project\GitHub\renewable-grid-analytics`, branch `main`.
+- Python 3.12.1 with the venv in `.venv`
+  - PowerShell: `.venv\Scripts\Activate.ps1`
+  - Git Bash: `source .venv/Scripts/activate`
+- Java 21 (Temurin), `JAVA_HOME` set. PySpark 4.x needs Java 17/21/25 and Python 3.11+.
+- PostgreSQL 18.6, Windows service `postgresql-x64-18`, database `grid_analytics`, `psql` on PATH.
+- Existing scripts: `pipelines/test_db_connection.py`, `pipelines/test_entsoe_api.py` (use the same `.env` variable names).
+- Existing notebooks: `notebooks/01_opsd_exploration.ipynb`, `notebooks/02_api_vs_opsd.ipynb`.
+
+## Secrets and safety (hard rules)
+
+- Never open, print, echo or copy `.env`. Load secrets with python-dotenv inside the code only.
+- Never put tokens or passwords in code, logs, notebooks, docs or commit messages.
+- `.env`, `data/` and `.venv` are git-ignored. Keep it that way; never `git add` them.
+- No fabricated results. Never invent numbers. Any figure in docs, README or slides must come from code in this
+  repo that actually ran. Illustrative values must be labelled as made up.
+
+## Locked scope
+
+| Zone | Mix | Role |
+|---|---|---|
+| DK_1 | very wind-heavy | core |
+| DE | wind, solar, coal | core; DE-AT-LU until 2018-09-30 21:00 UTC, DE-LU from 22:00 UTC |
+| IT_NORD | solar and gas | core |
+| NO_2 | hydro (contrast) | core |
+| GB_GBN | offshore wind, gas | comparison 2015 to Sep 2020 only |
+
+Sources:
+- **OPSD** hourly CSV (`time_series_60min_singleindex`, 50,401 rows x 299 columns): treat as complete up to
+  **2020-09-30 22:00 UTC** (its last row is only partly filled). Downloaded copy lives in `data/` (git-ignored).
+- **ENTSO-E Transparency REST API** via `entsoe-py`, from Oct 2020: day-ahead prices, actual load, actual generation
+  by type, and day-ahead forecasts of load, wind and solar. German prices come from the API for the whole period.
+  Limit is 400 requests/min: throttle to about 6-7 requests/s with retries and backoff.
+- **Open-Meteo** historical weather API (JSON, no key): wind speed and solar radiation at representative locations.
+- Rejected on purpose: the OPSD Austrian price column (whole numbers, about 6.4 EUR/MWh off), NASA POWER, any cloud
+  service (no S3, no Databricks), streaming (no Kafka/Flink).
+
+Integration rules:
+- Where OPSD and the API overlap, the API wins; the overlap is a consistency check (DK_1 Sep 2020: 719/719 matched).
+- Since 2025-10-01 prices (and some load series) are 15-minute: keep raw, average to hourly in the clean layer,
+  record the original resolution in `mtu_minutes`.
+
+## Architecture
+
+```
+OPSD CSV (batch, once) ----\
+ENTSO-E API (micro-batch) ---> raw layer -> Spark cleaning + checks -> clean layer -> Spark SQL -> analytics layer
+Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clean, analytics)        -> EDA, ML, Power BI
+```
+
+- Ingestion: Python (`requests`, `entsoe-py`). Zones come from a config file (`config/zones.yaml`), never hard-coded.
+  Schedule: prices daily (auction once a day), actual load/generation hourly, forecasts with the prices.
+  Save raw responses exactly as received.
+- Processing: PySpark in **local mode** with Spark SQL, writing to PostgreSQL over JDBC.
+  - Set `PYSPARK_PYTHON` and `PYSPARK_DRIVER_PYTHON` to `sys.executable` in the session builder (Windows).
+  - Keep `spark.driver.memory` modest (about 4g).
+  - If Spark fails on Windows with a winutils / HADOOP_HOME error, stop and tell me before installing anything.
+- Database: create a dedicated login role for the pipeline (password in `.env`); do not use `postgres` in pipeline code.
+- Orchestration: Apache Airflow is the target, but it does not run natively on Windows (needs WSL2 or Docker).
+  Fallback: a scheduled Python script via Windows Task Scheduler. Do not install Airflow without asking.
+  The pipeline must run 7 days unattended, starting by 10 Nov.
+
+## Data rules
+
+- All timestamps are timezone-aware **UTC** (`utc_timestamp` = start of the hour). Convert API local time at ingestion.
+- Data quality: expected-vs-actual timestamps, duplicates, daylight-saving errors, outliers (price spikes, runs of
+  zeros, solar at night), OPSD vs API overlap, weather vs output sanity check.
+- Fill only gaps of up to 2 hours, by interpolation, and mark them (`is_filled`).
+- Never delete suspect data. Flag it (rule flags, plus Isolation Forest `anomaly_score` / `is_anomaly`) for a person
+  to review. Every run writes a quality report per series.
+- Regime flags: German zone split (2018-10-01 local), 15-minute prices (2025-10-01).
+- Known issues: OPSD has no hydro/nuclear/fossil generation (so the share is wind + solar only); IT_NORD prices never
+  go negative and its wind is negligible; NO_2 has no solar series; GB prices have spikes up to 999 and two 24-hour
+  runs of zeros, currency unconfirmed.
+- Field names and units: `docs/data_dictionary.md` is the source of truth. Derived fields include `residual_load`,
+  `vre_share`, `value_factor_wind`, `value_factor_solar`, `is_negative`, `is_deep_negative` (<= -100 EUR/MWh).
+
+## Analysis rules (EDA and ML)
+
+Seven questions:
+1. Wind + solar share by zone, hour and season
+2. Price distributions by zone and year
+3. Price vs residual load across 10 renewable-share bands
+4. When negative and deep-negative prices happen
+5. Volatility by zone, and whether it rises with share
+6. Value factors of wind and solar as share rises
+7. Changes after 2020 and at the 2018 German split
+
+Methods:
+- Spearman correlation; 10 share bands; regression of price on wind, solar and load with month-by-year fixed effects
+  and Newey-West errors; daily volatility = standard deviation of hourly prices within the day.
+- Negative prices always stay in the sample.
+- Sanity check: the German estimate for 2015-2017 should be near Keeley et al. (about 9.6 EUR/MWh for 2010-2017).
+- Language: we report associations, not causes. SHAP explains the model, not the market.
+
+Price model:
+- LightGBM per zone. Target = price minus its monthly mean. Features: wind, solar, load, hour, weekday, month.
+- Time split only: train 2015-2022, tune 2023, test 2024 onwards. Never a random split.
+- Must beat a linear regression and a same-hour-last-week baseline. SHAP for explanations.
+
+Extras, in this cut order if time runs short:
+1. Negative-price classifier (stretch): uses only day-ahead forecasts and calendar features, same time split,
+   judged by precision, recall and PR-AUC, and must beat a forecast-share threshold rule.
+2. GARCH volatility model.
+3. Forecast robustness check: rerun the regressions and the price model with day-ahead forecasts instead of actuals.
+
+Power BI: 3 pages (data quality; zone comparison; prices, renewables, value factors and SHAP), reading the
+PostgreSQL analytics tables.
+
+## Plan (2026)
+
+| Dates | Work |
+|---|---|
+| 30 Oct - 3 Nov | Ingestion: prices, actuals, forecasts, weather |
+| 2 - 7 Nov | Quality checks, Isolation Forest, processed dataset |
+| 6 - 10 Nov | Orchestration set-up |
+| 6 - 14 Nov | EDA and ML price model on historical data |
+| 10 - 17 Nov | 7-day unattended run (must start by 10 Nov) |
+| 12 - 16 Nov | Power BI dashboard |
+| 14 - 17 Nov | Stretch: negative-price classifier |
+| 15 - 18 Nov | Integration, reproducibility test, report |
+| 19 Nov | Final evaluation |
+
+## Code conventions
+
+- Target layout: `config/`, `pipelines/ingestion/`, `pipelines/quality/`, `pipelines/processing/`,
+  `pipelines/orchestration/`, `sql/` (DDL), `notebooks/` (numbered), `tests/` (pytest), `docs/`, `data/` (ignored).
+- Python 3.12, type hints, short functions, docstrings that say why. Use `logging` in pipeline code, not `print`.
+- Settings and zone lists live in config files, not in code.
+- Add a pytest test for each parser and each quality rule.
