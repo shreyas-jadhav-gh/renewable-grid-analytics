@@ -88,7 +88,7 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
 - Fill only gaps of up to 2 hours, by interpolation, and mark them (`is_filled`).
 - Never delete suspect data. Flag it (rule flags, plus Isolation Forest `anomaly_score` / `is_anomaly`) for a person
   to review. Every run writes a quality report per series.
-- Regime flags: German zone split (2018-10-01 local), 15-minute prices (2025-10-01).
+- Regime flags: German zone split (2018-09-30 22:00 UTC), 15-minute prices (delivery from 1 Oct 2025 = 2025-09-30 22:00 UTC).
 - Known issues: OPSD has no hydro/nuclear/fossil generation (so the share is wind + solar only); IT_NORD prices never
   go negative and its wind is negligible; NO_2 has no solar series; GB prices have spikes up to 999 and two 24-hour
   runs of zeros, currency unconfirmed.

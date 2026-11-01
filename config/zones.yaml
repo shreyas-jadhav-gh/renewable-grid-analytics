@@ -1,0 +1,89 @@
+# Zone configuration: the single place where zones, areas and date ranges are defined.
+#
+# FORMAT RULES
+# - Every timestamp is a QUOTED ISO string with seconds and Z, e.g. "2020-09-30T22:00:00Z".
+#   (Unquoted values parse inconsistently in PyYAML.) Code parses them to timezone-aware UTC
+#   and rejects values without Z / offset.
+# - All ranges are half-open: [start, end). `start` is included, `end` is excluded.
+#   `end: null` means ongoing.
+# - `entsoe_area` values are entsoe-py `Area` names (checked against entsoe-py 0.8.1).
+# - `opsd_prefix` columns are matched by EXACT name `<prefix>_<measure>`, never by startswith:
+#   e.g. IT_NORD_AT_price_day_ahead (border price) and DE_tennet_* (TSO sub-areas) share a prefix.
+
+global:
+  # Start of the last complete OPSD hour: OPSD is complete for hours whose start is <= this value.
+  # Its final row (23:00 UTC) is only partly filled and has no prices.
+  opsd_last_complete_utc: "2020-09-30T22:00:00Z"
+  # Start of the overlap window, so there is no gap at the OPSD -> API handover.
+  # This applies to series that OPSD also has. German prices and ALL day-ahead forecasts (load, wind,
+  # solar) come from the API for the whole period, independent of api_from.
+  api_from: "2020-09-01T00:00:00Z"
+  # OPSD vs API consistency check. Only hours present in both sources are compared.
+  overlap_check:
+    start: "2020-09-01T00:00:00Z"
+    end: "2020-10-01T00:00:00Z"
+  # Where both sources have a value, the API wins.
+  api_wins_on_overlap: true
+  # SDAC day-ahead prices are 15-minute for delivery from 1 Oct 2025. That delivery day starts at
+  # 00:00 CEST = 22:00 UTC on 30 Sep. Keep raw, average to hourly in the clean layer.
+  # Loaders must detect the 15-minute resolution from the data itself (spacing of the timestamps);
+  # use this date only as a fallback.
+  mtu_15min_from: "2025-09-30T22:00:00Z"
+
+zones:
+  - id: DK_1
+    role: core
+    opsd_prefix: DK_1
+    entsoe_areas:
+      - area: DK_1
+        start: "2015-01-01T00:00:00Z"
+        end: null
+    start: "2015-01-01T00:00:00Z"   # OPSD's own first row is 2014-12-31T23:00:00Z
+    end: null
+
+  - id: DE
+    role: core
+    # OPSD national DE_ columns for load, wind and solar. They exclude Luxembourg.
+    opsd_prefix: DE
+    # No OPSD price column is used for Germany: the price comes from the API for the whole period.
+    # NOTE (Luxembourg load break): OPSD DE_ load excludes Luxembourg, while API load for DE_LU
+    # includes it, so the series may step at the OPSD -> API handover. Decide at load ingestion.
+    entsoe_areas:
+      - area: DE_AT_LU            # joint zone until the split
+        start: "2015-01-01T00:00:00Z"
+        end: "2018-09-30T22:00:00Z"
+      - area: DE_LU               # Germany-Luxembourg from the split
+        start: "2018-09-30T22:00:00Z"
+        end: null
+    start: "2015-01-01T00:00:00Z"
+    end: null
+
+  - id: IT_NORD
+    role: core
+    opsd_prefix: IT_NORD
+    entsoe_areas:
+      - area: IT_NORD
+        start: "2015-01-01T00:00:00Z"
+        end: null
+    start: "2015-01-01T00:00:00Z"
+    end: null
+
+  - id: NO_2
+    role: core
+    opsd_prefix: NO_2
+    entsoe_areas:
+      - area: NO_2
+        start: "2015-01-01T00:00:00Z"
+        end: null
+    start: "2015-01-01T00:00:00Z"
+    end: null
+
+  - id: GB_GBN
+    role: comparison              # historical comparison only, 2015 to Sep 2020
+    opsd_prefix: GB_GBN
+    entsoe_areas:
+      - area: GB                  # entsoe-py has no GB_GBN; GB = 10YGB----------A
+        start: "2015-01-01T00:00:00Z"
+        end: "2020-09-30T23:00:00Z"
+    start: "2015-01-01T00:00:00Z"
+    end: "2020-09-30T23:00:00Z"   # last included hour starts 22:00:00Z

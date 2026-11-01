@@ -1,0 +1,125 @@
+"""Load config/zones.yaml into typed, timezone-aware objects.
+
+Why: the zone list and all date ranges live in one YAML file, never in code. This module is the only
+place that turns the file's text into datetimes, so every timestamp is UTC-aware and every range is
+half-open [start, end).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_ZONES_PATH = Path(__file__).resolve().parents[2] / "config" / "zones.yaml"
+
+# Strict on purpose: YAML turns unquoted timestamps into naive or aware datetimes inconsistently,
+# so we only accept quoted strings of exactly this shape.
+_UTC_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def parse_utc(value: Any) -> datetime:
+    """Parse a quoted ISO string such as "2020-09-30T22:00:00Z" to a timezone-aware UTC datetime.
+
+    Raises ValueError for anything else (unquoted YAML datetimes, missing Z, offsets, dates only),
+    because a silently wrong timezone would shift every hour in the dataset.
+    """
+    if not isinstance(value, str) or not _UTC_PATTERN.match(value):
+        raise ValueError(
+            f"Timestamp must be a quoted ISO string like '2020-09-30T22:00:00Z', got {value!r}"
+        )
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def _parse_optional_utc(value: Any) -> datetime | None:
+    """Parse an end bound, where null means 'ongoing'."""
+    return None if value is None else parse_utc(value)
+
+
+@dataclass(frozen=True)
+class AreaWindow:
+    """An ENTSO-E area valid over the half-open range [start, end). end=None means ongoing."""
+
+    area: str
+    start: datetime
+    end: datetime | None
+
+
+@dataclass(frozen=True)
+class Zone:
+    """One bidding zone: its OPSD column prefix, ENTSO-E areas and overall date range."""
+
+    id: str
+    role: str
+    opsd_prefix: str
+    entsoe_areas: tuple[AreaWindow, ...]
+    start: datetime
+    end: datetime | None
+
+
+@dataclass(frozen=True)
+class GlobalConfig:
+    """Settings shared by all zones (handover, overlap window, 15-minute regime)."""
+
+    opsd_last_complete_utc: datetime
+    api_from: datetime
+    overlap_start: datetime
+    overlap_end: datetime
+    api_wins_on_overlap: bool
+    mtu_15min_from: datetime
+
+
+@dataclass(frozen=True)
+class ZonesConfig:
+    """The whole parsed zones.yaml."""
+
+    global_: GlobalConfig
+    zones: tuple[Zone, ...]
+
+    def zone(self, zone_id: str) -> Zone:
+        """Return the zone with this id, or raise KeyError listing the valid ids."""
+        for z in self.zones:
+            if z.id == zone_id:
+                return z
+        raise KeyError(f"Unknown zone {zone_id!r}; known: {[z.id for z in self.zones]}")
+
+
+def load_zones(path: Path | str | None = None) -> ZonesConfig:
+    """Read and validate zones.yaml (default: config/zones.yaml in this repo)."""
+    path = Path(path) if path else DEFAULT_ZONES_PATH
+    with path.open(encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+
+    g = raw["global"]
+    global_ = GlobalConfig(
+        opsd_last_complete_utc=parse_utc(g["opsd_last_complete_utc"]),
+        api_from=parse_utc(g["api_from"]),
+        overlap_start=parse_utc(g["overlap_check"]["start"]),
+        overlap_end=parse_utc(g["overlap_check"]["end"]),
+        api_wins_on_overlap=bool(g["api_wins_on_overlap"]),
+        mtu_15min_from=parse_utc(g["mtu_15min_from"]),
+    )
+
+    zones = tuple(
+        Zone(
+            id=z["id"],
+            role=z["role"],
+            opsd_prefix=z["opsd_prefix"],
+            entsoe_areas=tuple(
+                AreaWindow(a["area"], parse_utc(a["start"]), _parse_optional_utc(a["end"]))
+                for a in z["entsoe_areas"]
+            ),
+            start=parse_utc(z["start"]),
+            end=_parse_optional_utc(z["end"]),
+        )
+        for z in raw["zones"]
+    )
+    logger.info("Loaded %d zones from %s", len(zones), path)
+    return ZonesConfig(global_=global_, zones=zones)
