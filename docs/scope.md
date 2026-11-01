@@ -4,7 +4,7 @@
 **Programme:** M.Tech (AIML), Symbiosis Institute of Technology, Pune
 **Courses:** Data Engineering Essentials + Exploratory Data Analysis (common capstone)
 **Project ID:** 7 | Energy & Smart Grid Analytics | SDG 7
-**Last updated:** 18 October 2026 (revised after the literature review and the OPSD vs API checks)
+**Last updated:** 21 October 2026 (added Apache Spark, two machine-learning components and a novelty comparison, after feedback from other groups' reviews and the course guidelines)
 
 ## 1. Problem framing
 
@@ -41,6 +41,7 @@ This replaces the earlier five-zone plan.
 - The API is pulled from 30 Sep 2020 and takes precedence in the overlap.
 - Overlap hours are a consistency check. For DK_1 in September 2020, 719 overlapping price hours matched exactly. This is expected, because OPSD draws much of its data from ENTSO-E.
 - The API returns local time. Everything is converted to UTC immediately after ingestion.
+- The European day-ahead market (SDAC) moved to 15-minute prices for delivery from 1 October 2025. The pipeline keeps the raw 15-minute values and averages them to hourly for the processed dataset. Load can also arrive in 15-minute steps for some zones and is treated the same way.
 
 ### 5.2 German price
 - The German price comes from the API for the whole period: joint zone `DE_AT_LU` until 21:00 UTC on 30 Sep 2018, then `DE_LU` from 22:00 UTC.
@@ -72,20 +73,24 @@ The project has two separate pipelines. The DEE pipeline produces the processed 
 ### 7.1 Data engineering (DEE) pipeline
 1. **Sources:** OPSD CSV (batch), ENTSO-E API (micro-batch: hourly load and generation, daily prices), Open-Meteo.
 2. **Ingestion:** Python scripts (requests, entsoe-py); zones from a config file; throttled to 6 to 7 requests per second with retries; raw files kept untouched.
-3. **Cleaning and validation:** UTC conversion; expected vs actual timestamps; duplicates and daylight-saving hours; outliers; OPSD vs API overlap; marker columns for filled values; quality report per series.
+3. **Cleaning and validation (Apache Spark, PySpark in local mode):** UTC conversion; 15-minute values averaged to hourly; expected vs actual timestamps; duplicates and daylight-saving hours; outliers; OPSD vs API overlap; marker columns for filled values; **Isolation Forest** anomaly flags (reviewed, never deleted automatically); quality report per series.
 4. **Storage:** PostgreSQL database `grid_analytics` with raw, clean and analytics tables.
-5. **Processing:** SQL aggregations for the KPIs in section 8.3.
+5. **Processing:** Spark SQL aggregations for the KPIs in section 8.3, written to PostgreSQL.
 6. **Processed dataset:** one hourly table per zone in UTC with price, load, wind, solar, weather, quality and regime flags, and derived KPIs.
 
-Orchestration: Apache Airflow DAG (fallback: scheduled Python script). Spark is not needed (under 100,000 hourly rows per series). Optional, budget-capped S3 copy of raw files only if time allows.
+Orchestration: Apache Airflow DAG (fallback: scheduled Python script). Optional, budget-capped S3 copy of raw files only if time allows.
+
+**Why Spark:** the course guidelines ask for Spark/Databricks or other distributed processing "where justified". For the four zones studied (about 100,000 hourly rows per series, 2015 to 2026), pandas alone would cope. Spark is justified by the design target: all European bidding zones at 15-minute resolution. It runs in local mode on the laptop at no cost, and the same code can run on a cluster or Databricks. Fallback: the same steps in pandas if Spark setup fails on Windows.
+
+**Why no streaming:** day-ahead prices are published once a day, so scheduled micro-batches are enough. Kafka or Flink are future scope (near-real-time actual load and generation).
 
 ### 7.2 EDA pipeline
 1. **Processed dataset** (input from DEE).
 2. **Data understanding:** quality review, weather vs output plausibility, regime breaks.
 3. **Univariate:** distributions by zone and year; negative-price hours, mild vs deep.
 4. **Bivariate:** Spearman correlation; price vs residual load; outcomes by renewable-share band.
-5. **Multivariate:** regression with month-by-year effects and autocorrelation-robust errors; zone and period comparisons; benchmark check.
-6. **Insights and dashboard:** Power BI, three pages.
+5. **Multivariate:** regression with month-by-year effects and autocorrelation-robust errors; explainable LightGBM model with SHAP; zone and period comparisons; benchmark check.
+6. **Insights and dashboard:** Power BI, three pages (anomaly flags on page 1, SHAP contributions on page 3).
 
 ## 8. Analysis approach
 
@@ -106,33 +111,38 @@ The earlier question "Do weather variables track wind and solar output?" is now 
 - **Regression** of price on wind, solar and load with **month-by-year fixed effects**, to absorb slow-moving costs such as gas and carbon prices that our sources lack. Standard errors are **autocorrelation-robust** (Newey-West type), because each hour depends on the previous ones.
 - **Volatility:** standard deviation of hourly prices within each day, compared by zone and share band. A GARCH model, as used in [7], is a stretch goal (`arch` package).
 - **Negative prices:** two thresholds, any negative and at or below -100 EUR/MWh, following [8]; conditions examined by hour, weekday and residual load. Negative prices stay in every sample (unlike [3]).
-- **Regime flags:** the October 2018 German zone split is marked and analysed as a break.
+- **Explainable ML price model:** LightGBM [15] predicts each hour's price from wind, solar, load, hour, weekday and month, per zone. Target: price minus its monthly average (so slow fuel-cost shifts do not dominate). Train 2015 to 2022, tune on 2023, test on 2024 onwards (no random split: neighbouring hours would leak). Baselines: linear regression and same-hour-last-week (MAE, RMSE). SHAP [16] shows how much wind and solar moved each hour's modelled price, per zone and year. Extends the boosting approach of [3]. SHAP explains the model, not causation.
+- **Anomaly detection:** Isolation Forest [17] in the DEE quality layer scores each hour on its combination of price, load, wind, solar and time; flags go to the quality report for review. Checked against known issues (GB 999 spikes, zero stretches, night-time solar).
+- **Regime flags:** the October 2018 German zone split and the October 2025 move to 15-minute day-ahead prices are marked and analysed as breaks.
 
-### 8.3 KPIs (computed in SQL in the DEE pipeline)
+### 8.3 KPIs (computed with Spark SQL in the DEE pipeline)
 - Variable renewable share (wind + solar) of load
 - Average price and volatility
 - **Value factor** of wind and of solar: generation-weighted average price divided by the time-weighted average price, per zone and year. Computed only where the technology is material: wind for DK_1, Germany, NO_2 and GB; solar for Germany, IT_NORD and GB.
 - Negative-price hours: any, and at or below -100 EUR/MWh
 - Data completeness per series
+- SHAP contribution of wind and solar to the modelled price, per zone and year
 
 ### 8.4 Validation
 - **Benchmark:** Keeley et al. [3] report a combined wind and solar effect of about -9.6 EUR/MWh on German prices for 2010 to 2017. Our German estimate for 2015 to 2017 should be in the same general range. This is a plausibility check, not a replication; the periods, controls and models differ.
 - **Consistency:** OPSD vs API overlap hours; weather vs output plausibility.
 - **Robustness:** results per zone and per period, with and without extreme hours.
+- **ML evaluation:** price model tested on unseen years against linear and naive baselines; anomaly flags checked against known issues.
 
 ### 8.5 Stated limitations
 - No fuel or CO2 prices in our sources; month-by-year effects absorb slow-moving costs only partly.
 - The 2021 to 2022 gas price crisis confounds the before and after 2020 comparison.
 - OPSD starts in 2015, so 2010 to 2014 estimates cannot be reproduced.
-- Results describe associations, not causal effects.
+- Prices are 15-minute from October 2025; hourly averages smooth out swings within the hour.
+- Results describe associations, not causal effects; SHAP explains the model's behaviour, not causation.
 
 ## 9. Out of scope
 
-- Machine-learning price models (as in [3]); this is an EDA project.
+- Price forecasting for trading; the ML model is explanatory.
 - Distributional analysis of who gains and loses (as in [5]).
 - Causal claims.
 - Fuel and CO2 price data collection.
-- Spark and real-time streaming.
+- Real-time streaming (Kafka, Flink) and a managed Spark cluster (Databricks): future scope.
 
 ## 10. Literature basis
 
@@ -140,12 +150,28 @@ The earlier question "Do weather variables track wind and solar output?" is now 
 |---|---|---|
 | [1] | Wiese et al. (2019), Open Power System Data | UTC convention; OPSD as batch source |
 | [2] | Hirth et al. (2018), ENTSO-E Transparency Platform review | Users must check data quality themselves |
-| [3] | Keeley et al. (2020), MPRA 102314 | Study we extend; benchmark; they excluded negative prices |
+| [3] | Keeley et al. (2020), MPRA 102314 | Study we extend, including its boosting approach; benchmark; they excluded negative prices |
 | [4] | Würzburg et al. (2013), Energy Economics 40(S1) | Effect size depends on method, so we state ours |
 | [5] | Cludius et al. (2014), Energy Economics 44 | Size of the merit-order effect in Germany (about 6 EUR/MWh in 2010, 10 in 2012) |
 | [6] | Hirth (2013), Energy Economics 38 | Value factor; effect is not linear in share |
 | [7] | Ketterer (2014), Energy Economics 44 | Wind raises volatility; GARCH; regime changes matter |
 | [8] | Nicolosi (2010), Energy Policy 38(11) | Negative prices and their conditions; -100 EUR/MWh threshold |
+| [14] | Zaharia et al. (2016), Communications of the ACM 59(11) | Apache Spark, the processing engine |
+| [15] | Ke et al. (2017), NeurIPS 30 | LightGBM, the price model |
+| [16] | Lundberg & Lee (2017), NeurIPS 30 | SHAP, the explanation method |
+| [17] | Liu, Ting & Zhou (2008), ICDM | Isolation Forest, the anomaly detector |
+
+### Novelty against the reviewed studies
+
+| Dimension | Reviewed studies [3] to [8] | This project |
+|---|---|---|
+| Time period | Data up to 2017 at the latest | 2015 to 2026, incl. the 2021 to 2022 gas crisis and the 15-minute era |
+| Geography | Mostly Germany or Germany-Austria | Four contrasting zones, plus Great Britain |
+| Negative prices | Removed in [3]; studied for 2008 to 2009 in [8] | Kept everywhere; mild and deep counted |
+| Outcomes | Mostly price level; volatility [7] and value [6] separately | Level, volatility, negative hours, value factors together |
+| Machine learning | Boosting for Germany, 2010 to 2017 [3] | LightGBM + SHAP per zone, tested on unseen years; Isolation Forest for data quality |
+| Data quality | Not assessed in the price studies | Rule-based and ML checks; report on every run |
+| Engineering | Not a focus of the price studies | Automated Spark + PostgreSQL pipeline; zones by configuration |
 
 Full citations are in the Phase 1 deck (section 9).
 
@@ -159,6 +185,8 @@ Full citations are in the Phase 1 deck (section 9).
 - Whether Keeley et al. (2020) has since been published in a journal.
 
 ## 12. Environment
+
+- Apache Spark (PySpark, local mode; needs Java), LightGBM, SHAP, scikit-learn
 
 - PostgreSQL 18.6 (the server version the code connects to; local), database `grid_analytics`
 - Python virtual environment; packages pinned in `requirements.txt`

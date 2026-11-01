@@ -1,7 +1,7 @@
 # Data Dictionary
 
 **Project:** Renewable Grid Integration and Price Volatility Analytics
-**Last updated:** 18 October 2026
+**Last updated:** 21 October 2026
 **Status:** OPSD source columns inspected; derived metrics and flags defined (section 7) after the literature review. ENTSO-E API and Open-Meteo raw fields will be added when those layers are built.
 
 ## 1. Sources
@@ -85,6 +85,7 @@ Statistics are over the whole file, 2015 to September 2020.
 | IT_NORD never prices below zero | Minimum price 0.00 | Report as an observation; cause not verified |
 | Technologies too small for a value factor | IT_NORD wind max 98 MW; NO_2 has no solar series; DK_1 solar small | Compute value factors only where the technology is material (section 7) |
 | API returns local time | ENTSO-E timestamps carry the zone's UTC offset | Convert to UTC immediately after ingestion |
+| Mixed resolution from Oct 2025 | SDAC day-ahead prices are 15-minute for delivery from 1 Oct 2025; some load series are 15-minute | Keep raw values; average to hourly in the clean layer; record `mtu_minutes` |
 | API and OPSD prices identical in September 2020 | 719 overlapping hours for DK_1, maximum difference 0.0 | Expected, since OPSD draws much of its data from ENTSO-E; this tests OPSD's processing, not ENTSO-E's accuracy |
 
 ## 7. Derived metrics and flags (analytics layer)
@@ -101,9 +102,12 @@ Computed in SQL in the DEE pipeline and stored in the analytics tables. All are 
 | `is_negative` | price < 0 | flag | Negative prices kept in every sample |
 | `is_deep_negative` | price <= -100 | flag | Threshold used in Nicolosi (2010) [8] |
 | `hour_utc`, `weekday`, `month`, `year` | calendar fields from `utc_timestamp` | | Conditions for negative prices; month-by-year effects |
+| `mtu_minutes` | resolution of the source value before hourly averaging: 60, or 15 for day-ahead prices from 1 Oct 2025 (SDAC 15-minute go-live) | minutes | Regime flag; hourly averages hide variation within the hour |
 | `price_zone` | `DE_AT_LU` before 22:00 UTC 30 Sep 2018, `DE_LU` after | label | Regime flag for the German split |
 | `source` | `OPSD` or `API` | label | Provenance of each value |
 | `is_filled` | value filled or interpolated by the pipeline | flag | Marker columns, following OPSD practice [1] |
+| `anomaly_score`, `is_anomaly` | Isolation Forest score and flag on each hour's combination of price, load, wind, solar and time; for review, never used to delete data | score, flag | Liu, Ting & Zhou (2008); ML layer in data quality |
+| `shap_wind`, `shap_solar` | SHAP contribution of wind and of solar to the modelled price (LightGBM), per hour; averaged per zone and year for the dashboard | EUR/MWh | Lundberg & Lee (2017); explainable ML in the EDA |
 
 ## 8. Licensing and reuse
 
