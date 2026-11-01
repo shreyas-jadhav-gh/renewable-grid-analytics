@@ -121,3 +121,22 @@ def test_unquoted_yaml_timestamp_is_rejected(tmp_path: Path) -> None:
     f.write_text(broken, encoding="utf-8")
     with pytest.raises(ValueError):
         load_zones(f)
+
+
+def test_api_flag_defaults_to_true_and_only_gb_is_off() -> None:
+    cfg = load_zones()
+    assert {z.id: z.api for z in cfg.zones} == {
+        "DK_1": True,
+        "DE": True,
+        "IT_NORD": True,
+        "NO_2": True,
+        "GB_GBN": False,
+    }
+
+
+@pytest.mark.parametrize("bad", ['"false"', "0", "maybe"], ids=["string", "int", "word"])
+def test_api_flag_must_be_a_real_boolean(tmp_path: Path, bad: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("    api: false\n", f"    api: {bad}\n"), encoding="utf-8")
+    with pytest.raises(ValueError, match="api must be true or false"):
+        load_zones(f)

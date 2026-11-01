@@ -47,6 +47,19 @@ def _parse_optional_utc(value: Any) -> datetime | None:
     return None if value is None else parse_utc(value)
 
 
+def _parse_api_flag(zone_id: str, value: Any) -> bool:
+    """Read the optional per-zone `api` flag (default true); only a real YAML boolean is accepted.
+
+    Why strict: a string such as "false" is truthy in Python, so it would silently keep API loading
+    switched on for a zone that was meant to be skipped.
+    """
+    if value is None:
+        return True
+    if not isinstance(value, bool):
+        raise ValueError(f"Zone {zone_id}: api must be true or false (unquoted), got {value!r}")
+    return value
+
+
 def _parse_opsd_measures(zone_id: str, value: Any) -> Mapping[str, str]:
     """Validate a zone's measure -> OPSD column mapping.
 
@@ -87,6 +100,7 @@ class Zone:
     entsoe_areas: tuple[AreaWindow, ...]
     start: datetime
     end: datetime | None
+    api: bool = True  # False = never load this zone from the ENTSO-E API (see zones.yaml)
 
 
 @dataclass(frozen=True)
@@ -145,6 +159,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
             ),
             start=parse_utc(z["start"]),
             end=_parse_optional_utc(z["end"]),
+            api=_parse_api_flag(z["id"], z.get("api")),
         )
         for z in raw["zones"]
     )

@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SYNTHETIC TEST FIXTURE: shaped like an ENTSO-E day-ahead acknowledgement document, but every price is MADE UP. Not real market data. -->
+<Acknowledgement_MarketDocument xmlns="urn:iec62325.351:tc57wg16:451-1:acknowledgementdocument:7:0"><mRID>made-up</mRID><Reason><code>999</code><text>No matching data found for Data item Day-ahead Prices [12.1.D] and interval 2020-09-14T22:00Z/2020-09-15T22:00Z.</text></Reason></Acknowledgement_MarketDocument>

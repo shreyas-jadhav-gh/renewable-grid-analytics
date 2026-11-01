@@ -101,6 +101,10 @@ zones:
 
   - id: GB_GBN
     role: comparison              # historical comparison only, 2015 to Sep 2020
+    # api: false = never load this zone from the ENTSO-E API (OPSD already covers its whole range).
+    # Optional on every zone; the default is true. All API loaders (prices, load, generation,
+    # forecasts) must honour it.
+    api: false
     # The price currency is still unconfirmed (EUR vs GBP); the values are stored exactly as in OPSD.
     opsd_measures:
       price_day_ahead: GB_GBN_price_day_ahead

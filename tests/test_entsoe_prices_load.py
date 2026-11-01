@@ -1,0 +1,235 @@
+"""Tests for chunk planning, the replace-per-chunk write and the CLI helpers of entsoe_prices.
+
+No live API: a fake client returns saved XML fixtures. The DB tests use a TEMP table inside a
+transaction that is rolled back, so the real raw.entsoe_day_ahead_prices is never touched.
+"""
+
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.engine import Connection
+
+from pipelines.common import db
+from pipelines.common.config import load_zones
+from pipelines.ingestion import entsoe_prices as ep
+from pipelines.ingestion.entsoe_client import EntsoeError, RawResponse
+
+FIXTURES = Path(__file__).parent / "fixtures" / "entsoe"
+NOW = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+
+
+def utc(*args: int) -> datetime:
+    return datetime(*args, tzinfo=UTC)
+
+
+# ---------- chunk planning ----------
+
+
+def test_plan_counts_and_skips_gb_by_flag() -> None:
+    chunks, skipped = ep.plan_chunks(load_zones(), now=NOW)
+    assert skipped == ["GB_GBN"]
+    assert Counter(c.area for c in chunks) == {"DE_AT_LU": 45, "DE_LU": 99, "DK_1": 75, "IT_NORD": 75, "NO_2": 75}
+    assert not any(c.zone_id == "GB_GBN" for c in chunks)
+
+
+def test_german_chunks_cover_the_whole_period_and_split_at_the_zone_change() -> None:
+    chunks, _ = ep.plan_chunks(load_zones(), ["DE"], now=NOW)
+    assert chunks[0].start == utc(2015, 1, 1)  # DE has no OPSD price, so no api_from clipping
+    split = utc(2018, 9, 30, 22)
+    last_old = [c for c in chunks if c.area == "DE_AT_LU"][-1]
+    first_new = [c for c in chunks if c.area == "DE_LU"][0]
+    assert (last_old.start, last_old.end) == (utc(2018, 9, 1), split)
+    assert (first_new.start, first_new.end) == (split, utc(2018, 10, 1))  # the 2-hour stub
+    assert chunks[-1].end == utc(2026, 12, 1)  # open end: to the end of the current UTC month
+
+
+def test_chunks_are_contiguous_and_never_cross_a_month() -> None:
+    chunks, _ = ep.plan_chunks(load_zones(), now=NOW)
+    for area in {c.area for c in chunks}:
+        mine = [c for c in chunks if c.area == area]
+        assert all(a.end == b.start for a, b in zip(mine, mine[1:]))
+        assert all(c.start < c.end and (c.end - timedelta(microseconds=1)).month == c.start.month for c in mine)
+
+
+def test_zones_with_opsd_prices_start_at_api_from() -> None:
+    chunks, _ = ep.plan_chunks(load_zones(), ["DK_1", "IT_NORD", "NO_2"], now=NOW)
+    assert {c.start for c in chunks if c.start.year == 2020 and c.start.month == 9} == {utc(2020, 9, 1)}
+    assert min(c.start for c in chunks) == utc(2020, 9, 1)
+
+
+def test_start_and_end_only_clip() -> None:
+    chunks, _ = ep.plan_chunks(load_zones(), ["DK_1"], start=utc(2020, 9, 10), end=utc(2020, 10, 5), now=NOW)
+    assert [(c.start, c.end) for c in chunks] == [(utc(2020, 9, 10), utc(2020, 10, 1)), (utc(2020, 10, 1), utc(2020, 10, 5))]
+    clipped_before_api_from = ep.plan_chunks(load_zones(), ["DK_1"], start=utc(2019, 1, 1), end=utc(2020, 8, 1), now=NOW)[0]
+    assert clipped_before_api_from == []  # nothing: DK_1 is OPSD territory before 2020-09-01
+
+
+def test_explicitly_named_api_false_zone_is_still_skipped() -> None:
+    chunks, skipped = ep.plan_chunks(load_zones(), ["GB_GBN"], now=NOW)
+    assert chunks == [] and skipped == ["GB_GBN"]
+
+
+def test_december_rolls_into_next_year() -> None:
+    assert ep.split_months(utc(2019, 12, 15), utc(2020, 1, 10)) == [(utc(2019, 12, 15), utc(2020, 1, 1)), (utc(2020, 1, 1), utc(2020, 1, 10))]
+
+
+def test_parse_bound_accepts_dates_and_strict_iso_only() -> None:
+    assert ep.parse_bound("2020-09-01") == utc(2020, 9, 1)
+    assert ep.parse_bound("2018-09-30T22:00:00Z") == utc(2018, 9, 30, 22)
+    with pytest.raises(ValueError):
+        ep.parse_bound("2018-09-30T22:00:00")
+
+
+def test_price_params_have_eic_code_and_no_sequence_by_default() -> None:
+    params = ep.price_params("DE_LU")
+    assert params["in_Domain"] == params["out_Domain"] == "10Y1001A1001A82H"
+    assert params["documentType"] == "A44"
+    assert not any("classificationSequence" in k for k in params)
+    assert ep.price_params("DE_LU", sequence=2)["classificationSequence_AttributeInstanceComponent.position"] == 2
+
+
+def test_raw_path_keeps_each_fetch_apart(tmp_path: Path) -> None:
+    chunk = ep.Chunk("DK_1", "DK_1", utc(2020, 9, 1), utc(2020, 10, 1))
+    one = ep.raw_path(chunk, utc(2026, 11, 1, 12, 0, 5), tmp_path)
+    two = ep.raw_path(chunk, utc(2026, 11, 1, 12, 5, 0), tmp_path)
+    assert one != two
+    assert one.relative_to(tmp_path).as_posix() == "DK_1/2020-09__20261101T120005000000Z.xml"
+
+
+# ---------- load_chunk with a fake client and a temp table ----------
+
+
+class FakeClient:
+    """Stands in for EntsoeClient: returns queued responses (or raises queued exceptions)."""
+
+    def __init__(self, *items: Any) -> None:
+        self.items, self.calls = list(items), []
+
+    def fetch(self, params: dict, start: datetime, end: datetime) -> RawResponse:
+        self.calls.append((params, start, end))
+        item = self.items.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def xml(name: str, status: int = 200, empty: bool = False) -> RawResponse:
+    return RawResponse((FIXTURES / name).read_bytes(), status, empty)
+
+
+TEMP = "pg_temp.entsoe_test"
+CHUNK = ep.Chunk("DK_1", "DK_1", utc(2020, 9, 15), utc(2020, 9, 16))
+
+
+@pytest.fixture
+def conn() -> Iterator[Connection]:
+    try:
+        engine = db.get_engine()
+        c = engine.connect()
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL not reachable as grid_pipeline ({type(exc).__name__}); DB tests skipped")
+    trans = c.begin()
+    c.exec_driver_sql("CREATE TEMP TABLE entsoe_test (LIKE raw.entsoe_day_ahead_prices INCLUDING ALL)")
+    try:
+        yield c
+    finally:
+        trans.rollback()
+        c.close()
+        engine.dispose()
+
+
+def begin_on(conn: Connection):
+    @contextmanager
+    def begin() -> Iterator[Connection]:
+        yield conn
+
+    return begin
+
+
+def count(conn: Connection) -> int:
+    return conn.execute(text(f"SELECT count(*) FROM {TEMP}")).scalar_one()
+
+
+def test_load_chunk_saves_raw_pads_the_request_and_cuts_rows_to_the_chunk(conn: Connection, tmp_path: Path) -> None:
+    client = FakeClient(xml("a01_hourly_24.xml"))
+    report = ep.load_chunk(client, begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    _, start, end = client.calls[0]
+    assert (start, end) == (CHUNK.start - timedelta(days=1), CHUNK.end + timedelta(days=1))
+    # fixture covers 2020-09-14T22:00Z..2020-09-15T22:00Z; the chunk is 09-15 00:00..09-16 00:00 -> 22 hours
+    assert (report.status, report.rows, report.resolutions, report.currencies) == ("ok", 22, "60", "EUR")
+    assert report.first == utc(2020, 9, 15, 0) and report.last == utc(2020, 9, 15, 21)
+    saved = list(tmp_path.rglob("*.xml"))
+    assert len(saved) == 1 and saved[0].read_bytes() == (FIXTURES / "a01_hourly_24.xml").read_bytes()
+    row = conn.execute(text(f"SELECT zone_id, area, source_file, loaded_at FROM {TEMP} LIMIT 1")).one()
+    assert row.zone_id == "DK_1" and row.area == "DK_1" and row.source_file.endswith(".xml")
+    assert count(conn) == 22
+
+
+def test_rerun_does_not_duplicate_and_replaces_changed_values(conn: Connection, tmp_path: Path) -> None:
+    for _ in range(2):
+        ep.load_chunk(FakeClient(xml("a01_hourly_24.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+        assert count(conn) == 22
+    ep.load_chunk(FakeClient(xml("two_series_same_interval.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    assert count(conn) == 44  # old series replaced by the two parallel ones, 22 hours each
+    keys = {r[0] for r in conn.execute(text(f"SELECT DISTINCT series_key FROM {TEMP}"))}
+    assert keys == {"A62|A01|1|EUR|MWH|A01", "A62|A01|2|EUR|MWH|A01"}
+
+
+def test_only_the_chunk_is_replaced_not_its_neighbours(conn: Connection, tmp_path: Path) -> None:
+    ep.load_chunk(FakeClient(xml("a01_hourly_24.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    other = ep.Chunk("DK_1", "DK_1", utc(2020, 9, 14), utc(2020, 9, 15))  # the day before
+    ep.load_chunk(FakeClient(xml("a01_hourly_24.xml")), begin_on(conn), other, raw_dir=tmp_path, table=TEMP)
+    assert count(conn) == 22 + 2  # 22:00 and 23:00 UTC on 09-14 are the only fixture hours inside `other`
+    ep.load_chunk(FakeClient(xml("a01_hourly_24.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    assert count(conn) == 24
+
+
+def test_empty_answer_keeps_existing_rows_and_warns(conn: Connection, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    ep.load_chunk(FakeClient(xml("a01_hourly_24.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    with caplog.at_level("WARNING"):
+        report = ep.load_chunk(
+            FakeClient(xml("no_matching_data.xml", status=200, empty=True)), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP
+        )
+    assert report.status == "empty" and count(conn) == 22
+    assert any("existing rows are kept" in r.getMessage() for r in caplog.records)
+    assert len(list(tmp_path.rglob("*.xml"))) == 2  # the empty answer is saved raw too
+
+
+def test_failures_are_reported_and_write_nothing(conn: Connection, tmp_path: Path) -> None:
+    ep.load_chunk(FakeClient(xml("a01_hourly_24.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    api_down = ep.load_chunk(FakeClient(EntsoeError("ENTSO-E request failed (HTTP 500)")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    duplicate = ep.load_chunk(FakeClient(xml("duplicate_series.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    unknown = ep.load_chunk(FakeClient(xml("unknown_resolution.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    assert [r.status for r in (api_down, duplicate, unknown)] == ["failed"] * 3
+    assert "HTTP 500" in api_down.message and "DuplicateSeriesError" in duplicate.message and "PT7M" in unknown.message
+    assert count(conn) == 22  # untouched
+
+
+def test_replace_chunk_rows_with_empty_frame_deletes_nothing(conn: Connection, tmp_path: Path) -> None:
+    ep.load_chunk(FakeClient(xml("a01_hourly_24.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
+    empty = ep.parse_price_document((FIXTURES / "no_matching_data.xml").read_bytes()).rows
+    assert ep.replace_chunk_rows(conn, empty, CHUNK, "x.xml", table=TEMP) == 0
+    assert count(conn) == 22
+
+
+def test_unsafe_table_name_is_refused(conn: Connection) -> None:
+    rows = ep.parse_price_document((FIXTURES / "a01_hourly_24.xml").read_bytes()).rows
+    with pytest.raises(ValueError, match="unsafe table name"):
+        ep.replace_chunk_rows(conn, rows, CHUNK, "x.xml", table="raw.t; DROP TABLE raw.t")
+
+
+# ---------- reports ----------
+
+
+def test_summary_counts_per_area() -> None:
+    a = ep.Chunk("DK_1", "DK_1", utc(2020, 9, 1), utc(2020, 10, 1))
+    b = ep.Chunk("DK_1", "DK_1", utc(2020, 10, 1), utc(2020, 11, 1))
+    reports = [ep.ChunkReport(a, "ok", rows=720), ep.ChunkReport(b, "failed", message="x")]
+    assert ep.summarize(reports) == ["DK_1     chunks=2 ok=1 empty=0 failed=1 rows=720"]
+    assert "failed" in reports[1].line() and "rows=720" in reports[0].line()
