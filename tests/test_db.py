@@ -5,6 +5,7 @@ variable stays deleted.
 """
 
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -86,6 +87,65 @@ class _FakeEngine:
 
     def dispose(self) -> None:
         self.disposed = True
+
+
+class _RecordingConn:
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+
+    def exec_driver_sql(self, sql: str) -> None:
+        self.statements.append(sql)
+
+
+class _RecordingEngine:
+    """begin() yields one connection and records whether the transaction committed or rolled back."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.conn = _RecordingConn()
+        self.fail = fail
+        self.committed = False
+        self.disposed = False
+
+    def begin(self) -> "_RecordingEngine":
+        return self
+
+    def __enter__(self) -> _RecordingConn:
+        return self.conn
+
+    def __exit__(self, exc_type: object, *rest: object) -> None:
+        self.committed = exc_type is None
+
+    def dispose(self) -> None:
+        self.disposed = True
+
+
+def test_apply_sql_file_runs_whole_file_in_one_transaction(tmp_path: Path) -> None:
+    f = tmp_path / "x.sql"
+    f.write_text("create table t (a int); -- a: comment with a colon\n", encoding="utf-8")
+    engine = _RecordingEngine()
+    db.apply_sql_file(f, engine=engine)  # type: ignore[arg-type]
+    assert engine.conn.statements == [f.read_text(encoding="utf-8")]
+    assert engine.committed is True
+    assert engine.disposed is False  # a caller-supplied engine is not ours to dispose
+
+
+def test_apply_sql_file_uses_and_disposes_its_own_engine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake = _RecordingEngine()
+    monkeypatch.setattr(db, "get_engine", lambda: fake)
+    f = tmp_path / "x.sql"
+    f.write_text("select 1;", encoding="utf-8")
+    db.apply_sql_file(f)
+    assert fake.disposed is True
+
+
+def test_the_opsd_ddl_defines_the_agreed_columns_and_key() -> None:
+    sql = Path("sql/002_raw_opsd.sql").read_text(encoding="utf-8")
+    assert "raw.opsd_hourly" in sql
+    assert "PRIMARY KEY (utc_timestamp, zone_id, measure)" in sql
+    for col in ("utc_timestamp  timestamptz", "zone_id", "measure", "value", "source_column", "loaded_at"):
+        assert col in sql
 
 
 def test_check_connection_logs_user_but_never_the_password(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
@@ -64,6 +65,26 @@ def check_connection() -> tuple[str, str]:
         engine.dispose()
     logger.info("Connected as %s to %s", user, version)
     return user, version
+
+
+def apply_sql_file(path: Path | str, engine: Engine | None = None) -> None:
+    """Run a plain-SQL file (e.g. sql/002_raw_opsd.sql) as the pipeline role, in one transaction.
+
+    Why: DDL for tables the pipeline owns must be applied by `grid_pipeline`, not `postgres`, so the
+    owner is right. One transaction means a file applies fully or not at all. Only for plain SQL:
+    files with psql meta-commands (like 001_roles_and_schemas.sql) must be run with psql.
+    """
+    path = Path(path)
+    sql = path.read_text(encoding="utf-8")
+    own_engine = engine is None
+    engine = engine or get_engine()
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(sql)  # driver-level: no ':name' bind parsing of the file's text
+    finally:
+        if own_engine:
+            engine.dispose()
+    logger.info("Applied %s", path.name)
 
 
 if __name__ == "__main__":

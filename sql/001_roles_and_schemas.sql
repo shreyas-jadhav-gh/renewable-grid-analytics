@@ -36,3 +36,8 @@ ALTER SCHEMA analytics OWNER TO grid_pipeline;
 -- Allow connecting to this database only, and keep the role out of the shared public schema.
 GRANT CONNECT ON DATABASE grid_analytics TO grid_pipeline;
 REVOKE CREATE ON SCHEMA public FROM grid_pipeline;
+
+-- Why: timestamptz values are displayed in the session time zone. Without this, a query run from an
+-- IST machine shows 10:00 UTC as 15:30, which is easy to misread. Setting the database default to
+-- UTC makes every new session show UTC. Stored instants do not change. Applies to NEW sessions only.
+ALTER DATABASE grid_analytics SET timezone TO 'UTC';

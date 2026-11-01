@@ -12,11 +12,15 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 import yaml
 
 logger = logging.getLogger(__name__)
+
+# The measures we load from OPSD, in the vocabulary of docs/data_dictionary.md.
+OPSD_MEASURES = ("price_day_ahead", "load_actual", "wind_generation", "solar_generation")
 
 DEFAULT_ZONES_PATH = Path(__file__).resolve().parents[2] / "config" / "zones.yaml"
 
@@ -43,6 +47,27 @@ def _parse_optional_utc(value: Any) -> datetime | None:
     return None if value is None else parse_utc(value)
 
 
+def _parse_opsd_measures(zone_id: str, value: Any) -> Mapping[str, str]:
+    """Validate a zone's measure -> OPSD column mapping.
+
+    Why strict: a typo'd measure or a column used twice would silently load the wrong series into the
+    raw layer, and nothing downstream could tell.
+    """
+    if not isinstance(value, dict) or not value:
+        raise ValueError(f"Zone {zone_id}: opsd_measures must be a non-empty mapping")
+    unknown = set(value) - set(OPSD_MEASURES)
+    if unknown:
+        raise ValueError(
+            f"Zone {zone_id}: unknown measure(s) {sorted(unknown)}; allowed: {list(OPSD_MEASURES)}"
+        )
+    columns = list(value.values())
+    if not all(isinstance(c, str) and c for c in columns):
+        raise ValueError(f"Zone {zone_id}: every OPSD column name must be a non-empty string")
+    if len(set(columns)) != len(columns):
+        raise ValueError(f"Zone {zone_id}: the same OPSD column is mapped to two measures")
+    return MappingProxyType(dict(value))
+
+
 @dataclass(frozen=True)
 class AreaWindow:
     """An ENTSO-E area valid over the half-open range [start, end). end=None means ongoing."""
@@ -54,11 +79,11 @@ class AreaWindow:
 
 @dataclass(frozen=True)
 class Zone:
-    """One bidding zone: its OPSD column prefix, ENTSO-E areas and overall date range."""
+    """One bidding zone: its OPSD columns per measure, ENTSO-E areas and overall date range."""
 
     id: str
     role: str
-    opsd_prefix: str
+    opsd_measures: Mapping[str, str]  # our measure name -> exact OPSD column name
     entsoe_areas: tuple[AreaWindow, ...]
     start: datetime
     end: datetime | None
@@ -69,6 +94,7 @@ class GlobalConfig:
     """Settings shared by all zones (handover, overlap window, 15-minute regime)."""
 
     opsd_last_complete_utc: datetime
+    opsd_csv_path: Path  # relative to the repo root, or absolute
     api_from: datetime
     overlap_start: datetime
     overlap_end: datetime
@@ -100,6 +126,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
     g = raw["global"]
     global_ = GlobalConfig(
         opsd_last_complete_utc=parse_utc(g["opsd_last_complete_utc"]),
+        opsd_csv_path=Path(g["opsd_csv_path"]),
         api_from=parse_utc(g["api_from"]),
         overlap_start=parse_utc(g["overlap_check"]["start"]),
         overlap_end=parse_utc(g["overlap_check"]["end"]),
@@ -111,7 +138,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
         Zone(
             id=z["id"],
             role=z["role"],
-            opsd_prefix=z["opsd_prefix"],
+            opsd_measures=_parse_opsd_measures(z["id"], z.get("opsd_measures")),
             entsoe_areas=tuple(
                 AreaWindow(a["area"], parse_utc(a["start"]), _parse_optional_utc(a["end"]))
                 for a in z["entsoe_areas"]

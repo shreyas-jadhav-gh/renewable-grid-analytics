@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from pipelines.common.config import load_zones, parse_utc
+from pipelines.common.config import OPSD_MEASURES, load_zones, parse_utc
 
 
 def test_parse_utc_returns_aware_utc() -> None:
@@ -31,9 +31,9 @@ def test_load_zones_lists_the_five_zones() -> None:
         cfg.zone("FR")
 
 
-def test_every_zone_has_prefix_and_area_inside_its_range() -> None:
+def test_every_zone_has_measures_and_area_inside_its_range() -> None:
     for z in load_zones().zones:
-        assert z.opsd_prefix
+        assert z.opsd_measures
         assert z.entsoe_areas
         assert z.start.tzinfo is not None
         for a in z.entsoe_areas:
@@ -65,6 +65,51 @@ def test_handover_keys_leave_no_gap() -> None:
 
 def test_15_minute_regime_starts_at_22_00_utc_on_30_sep_2025() -> None:
     assert load_zones().global_.mtu_15min_from == datetime(2025, 9, 30, 22, 0, tzinfo=UTC)
+
+
+def test_opsd_measures_exact_columns_for_the_four_pitfall_zones() -> None:
+    cfg = load_zones()
+    # German price is API-only; NO_2 has no solar series.
+    assert "price_day_ahead" not in cfg.zone("DE").opsd_measures
+    assert "solar_generation" not in cfg.zone("NO_2").opsd_measures
+    # Onshore-only wind for IT_NORD and NO_2, total wind elsewhere.
+    assert cfg.zone("IT_NORD").opsd_measures["wind_generation"] == "IT_NORD_wind_onshore_generation_actual"
+    assert cfg.zone("NO_2").opsd_measures["wind_generation"] == "NO_2_wind_onshore_generation_actual"
+    assert cfg.zone("DK_1").opsd_measures["wind_generation"] == "DK_1_wind_generation_actual"
+    # The border price must never be picked for the zone price.
+    assert cfg.zone("IT_NORD").opsd_measures["price_day_ahead"] == "IT_NORD_price_day_ahead"
+
+
+def test_each_zone_maps_each_column_once_and_uses_known_measures() -> None:
+    for z in load_zones().zones:
+        cols = list(z.opsd_measures.values())
+        assert len(cols) == len(set(cols))
+        assert set(z.opsd_measures) <= set(OPSD_MEASURES)
+
+
+def test_opsd_csv_path_is_configured() -> None:
+    assert load_zones().global_.opsd_csv_path == Path("data/raw/time_series_60min_singleindex.csv")
+
+
+def _zones_text_with(old: str, new: str) -> str:
+    text = Path("config/zones.yaml").read_text(encoding="utf-8")
+    assert old in text
+    return text.replace(old, new, 1)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("      load_actual: DK_1_load_actual_entsoe_transparency", "      load_actaul: DK_1_load_actual_entsoe_transparency"),
+        ("      solar_generation: DK_1_solar_generation_actual", "      solar_generation: DK_1_wind_generation_actual"),
+    ],
+    ids=["unknown-measure", "column-used-twice"],
+)
+def test_bad_opsd_measures_are_rejected(tmp_path: Path, old: str, new: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with(old, new), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_zones(f)
 
 
 def test_unquoted_yaml_timestamp_is_rejected(tmp_path: Path) -> None:

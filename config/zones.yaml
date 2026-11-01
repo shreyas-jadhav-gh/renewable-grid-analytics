@@ -7,13 +7,18 @@
 # - All ranges are half-open: [start, end). `start` is included, `end` is excluded.
 #   `end: null` means ongoing.
 # - `entsoe_area` values are entsoe-py `Area` names (checked against entsoe-py 0.8.1).
-# - `opsd_prefix` columns are matched by EXACT name `<prefix>_<measure>`, never by startswith:
-#   e.g. IT_NORD_AT_price_day_ahead (border price) and DE_tennet_* (TSO sub-areas) share a prefix.
+# - `opsd_measures` maps OUR measure name -> the EXACT OPSD column name. Columns are never found by
+#   prefix: IT_NORD_AT_price_day_ahead (border price) and DE_tennet_* (TSO sub-areas) share a prefix
+#   with the columns we want. A measure that is missing from a zone's mapping means "not loaded from
+#   OPSD for this zone". Allowed measures: price_day_ahead, load_actual, wind_generation,
+#   solar_generation.
 
 global:
   # Start of the last complete OPSD hour: OPSD is complete for hours whose start is <= this value.
   # Its final row (23:00 UTC) is only partly filled and has no prices.
   opsd_last_complete_utc: "2020-09-30T22:00:00Z"
+  # The downloaded OPSD hourly CSV (git-ignored), relative to the repo root.
+  opsd_csv_path: "data/raw/time_series_60min_singleindex.csv"
   # Start of the overlap window, so there is no gap at the OPSD -> API handover.
   # This applies to series that OPSD also has. German prices and ALL day-ahead forecasts (load, wind,
   # solar) come from the API for the whole period, independent of api_from.
@@ -33,7 +38,11 @@ global:
 zones:
   - id: DK_1
     role: core
-    opsd_prefix: DK_1
+    opsd_measures:
+      price_day_ahead: DK_1_price_day_ahead
+      load_actual: DK_1_load_actual_entsoe_transparency
+      wind_generation: DK_1_wind_generation_actual
+      solar_generation: DK_1_solar_generation_actual
     entsoe_areas:
       - area: DK_1
         start: "2015-01-01T00:00:00Z"
@@ -44,10 +53,13 @@ zones:
   - id: DE
     role: core
     # OPSD national DE_ columns for load, wind and solar. They exclude Luxembourg.
-    opsd_prefix: DE
-    # No OPSD price column is used for Germany: the price comes from the API for the whole period.
+    # No price_day_ahead here on purpose: the German price comes from the API for the whole period.
     # NOTE (Luxembourg load break): OPSD DE_ load excludes Luxembourg, while API load for DE_LU
-    # includes it, so the series may step at the OPSD -> API handover. Decide at load ingestion.
+    # includes it, so the series may step at the OPSD -> API handover. Stored as is; decide later.
+    opsd_measures:
+      load_actual: DE_load_actual_entsoe_transparency
+      wind_generation: DE_wind_generation_actual
+      solar_generation: DE_solar_generation_actual
     entsoe_areas:
       - area: DE_AT_LU            # joint zone until the split
         start: "2015-01-01T00:00:00Z"
@@ -60,7 +72,12 @@ zones:
 
   - id: IT_NORD
     role: core
-    opsd_prefix: IT_NORD
+    # Wind is ONSHORE only (OPSD has no total-wind column for this zone); it is also negligible.
+    opsd_measures:
+      price_day_ahead: IT_NORD_price_day_ahead
+      load_actual: IT_NORD_load_actual_entsoe_transparency
+      wind_generation: IT_NORD_wind_onshore_generation_actual
+      solar_generation: IT_NORD_solar_generation_actual
     entsoe_areas:
       - area: IT_NORD
         start: "2015-01-01T00:00:00Z"
@@ -70,7 +87,11 @@ zones:
 
   - id: NO_2
     role: core
-    opsd_prefix: NO_2
+    # Wind is ONSHORE only (OPSD has no total-wind column for this zone). No solar series exists.
+    opsd_measures:
+      price_day_ahead: NO_2_price_day_ahead
+      load_actual: NO_2_load_actual_entsoe_transparency
+      wind_generation: NO_2_wind_onshore_generation_actual
     entsoe_areas:
       - area: NO_2
         start: "2015-01-01T00:00:00Z"
@@ -80,7 +101,12 @@ zones:
 
   - id: GB_GBN
     role: comparison              # historical comparison only, 2015 to Sep 2020
-    opsd_prefix: GB_GBN
+    # The price currency is still unconfirmed (EUR vs GBP); the values are stored exactly as in OPSD.
+    opsd_measures:
+      price_day_ahead: GB_GBN_price_day_ahead
+      load_actual: GB_GBN_load_actual_entsoe_transparency
+      wind_generation: GB_GBN_wind_generation_actual
+      solar_generation: GB_GBN_solar_generation_actual
     entsoe_areas:
       - area: GB                  # entsoe-py has no GB_GBN; GB = 10YGB----------A
         start: "2015-01-01T00:00:00Z"
