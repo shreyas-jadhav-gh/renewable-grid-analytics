@@ -60,6 +60,19 @@ def _parse_api_flag(zone_id: str, value: Any) -> bool:
     return value
 
 
+def _parse_sequence(zone_id: str, value: Any) -> int | None:
+    """Read the optional per-area `sequence` (a whole number >= 1); missing means 'no filter'.
+
+    Why strict: DE_LU has two parallel auctions per day in the API; a wrong or stringly-typed value
+    would silently select the wrong one (or none).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"Zone {zone_id}: sequence must be a whole number >= 1, got {value!r}")
+    return value
+
+
 def _parse_opsd_measures(zone_id: str, value: Any) -> Mapping[str, str]:
     """Validate a zone's measure -> OPSD column mapping.
 
@@ -88,6 +101,8 @@ class AreaWindow:
     area: str
     start: datetime
     end: datetime | None
+    # ENTSO-E auction sequence to request (classificationSequence position); None = send no filter.
+    sequence: int | None = None
 
 
 @dataclass(frozen=True)
@@ -154,7 +169,9 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
             role=z["role"],
             opsd_measures=_parse_opsd_measures(z["id"], z.get("opsd_measures")),
             entsoe_areas=tuple(
-                AreaWindow(a["area"], parse_utc(a["start"]), _parse_optional_utc(a["end"]))
+                AreaWindow(
+                    a["area"], parse_utc(a["start"]), _parse_optional_utc(a["end"]), _parse_sequence(z["id"], a.get("sequence"))
+                )
                 for a in z["entsoe_areas"]
             ),
             start=parse_utc(z["start"]),

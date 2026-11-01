@@ -67,6 +67,12 @@ zones:
       - area: DE_LU               # Germany-Luxembourg from the split
         start: "2018-09-30T22:00:00Z"
         end: null
+        # The API returns two parallel auctions for DE_LU. Sequence 1 is the SDAC day-ahead price: on
+        # 2019-06-12 it matched OPSD's DE_LU column in 24 of 24 hours, and on 2026-10-14 it equalled
+        # DK_1 and NL in all 12 periods where those two agree (sequence 2: in none).
+        # Optional on any area: `sequence: N` is sent as the classificationSequence filter. An area
+        # without it sends no filter, and the loader fails a chunk whose answer has several sequences.
+        sequence: 1
     start: "2015-01-01T00:00:00Z"
     end: null
 

@@ -130,3 +130,9 @@ def test_unknown_resolution_is_refused_not_guessed() -> None:
 def test_invalid_xml_raises_a_parse_error() -> None:
     with pytest.raises(PriceParseError, match="Not valid XML"):
         parse_price_document(b"<oops")
+
+
+def test_sequences_in_the_document_are_reported() -> None:
+    assert parse("two_series_same_interval.xml").sequences == {"1", "2"}
+    assert parse("single_sequence_1.xml").sequences == {"1"}
+    assert parse("a01_hourly_24.xml").sequences == {"-"}  # no sequence element

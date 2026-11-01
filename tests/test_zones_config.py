@@ -140,3 +140,18 @@ def test_api_flag_must_be_a_real_boolean(tmp_path: Path, bad: str) -> None:
     f.write_text(_zones_text_with("    api: false\n", f"    api: {bad}\n"), encoding="utf-8")
     with pytest.raises(ValueError, match="api must be true or false"):
         load_zones(f)
+
+
+def test_sequence_is_set_only_on_the_de_lu_window() -> None:
+    cfg = load_zones()
+    seqs = {(z.id, a.area): a.sequence for z in cfg.zones for a in z.entsoe_areas}
+    assert seqs[("DE", "DE_LU")] == 1
+    assert [k for k, v in seqs.items() if v is not None] == [("DE", "DE_LU")]
+
+
+@pytest.mark.parametrize("bad", ['"1"', "0", "-1", "1.5", "true"], ids=["string", "zero", "negative", "float", "bool"])
+def test_sequence_must_be_a_whole_number_of_at_least_one(tmp_path: Path, bad: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("        sequence: 1\n", f"        sequence: {bad}\n"), encoding="utf-8")
+    with pytest.raises(ValueError, match="sequence must be a whole number"):
+        load_zones(f)

@@ -38,6 +38,12 @@ def test_plan_counts_and_skips_gb_by_flag() -> None:
     assert not any(c.zone_id == "GB_GBN" for c in chunks)
 
 
+def test_only_de_lu_chunks_carry_a_sequence() -> None:
+    chunks, _ = ep.plan_chunks(load_zones(), now=NOW)
+    assert {c.area for c in chunks if c.sequence == 1} == {"DE_LU"}
+    assert all(c.sequence is None for c in chunks if c.area != "DE_LU")
+
+
 def test_german_chunks_cover_the_whole_period_and_split_at_the_zone_change() -> None:
     chunks, _ = ep.plan_chunks(load_zones(), ["DE"], now=NOW)
     assert chunks[0].start == utc(2015, 1, 1)  # DE has no OPSD price, so no api_from clipping
@@ -125,6 +131,7 @@ def xml(name: str, status: int = 200, empty: bool = False) -> RawResponse:
 
 TEMP = "pg_temp.entsoe_test"
 CHUNK = ep.Chunk("DK_1", "DK_1", utc(2020, 9, 15), utc(2020, 9, 16))
+CHUNK_SEQ1 = ep.Chunk("DK_1", "DK_1", utc(2020, 9, 15), utc(2020, 9, 16), sequence=1)
 
 
 @pytest.fixture
@@ -175,10 +182,11 @@ def test_rerun_does_not_duplicate_and_replaces_changed_values(conn: Connection, 
     for _ in range(2):
         ep.load_chunk(FakeClient(xml("a01_hourly_24.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
         assert count(conn) == 22
-    ep.load_chunk(FakeClient(xml("two_series_same_interval.xml")), begin_on(conn), CHUNK, raw_dir=tmp_path, table=TEMP)
-    assert count(conn) == 44  # old series replaced by the two parallel ones, 22 hours each
+    ep.load_chunk(FakeClient(xml("single_sequence_1.xml")), begin_on(conn), CHUNK_SEQ1, raw_dir=tmp_path, table=TEMP)
+    assert count(conn) == 22  # the old (unsequenced) series is replaced, not added to
     keys = {r[0] for r in conn.execute(text(f"SELECT DISTINCT series_key FROM {TEMP}"))}
-    assert keys == {"A62|A01|1|EUR|MWH|A01", "A62|A01|2|EUR|MWH|A01"}
+    assert keys == {"A62|A01|1|EUR|MWH|A01"}
+    assert conn.execute(text(f"SELECT min(value) FROM {TEMP}")).scalar_one() == 703.0  # made-up value 700 + position 3 (00:00 UTC is the chunk's first hour)
 
 
 def test_only_the_chunk_is_replaced_not_its_neighbours(conn: Connection, tmp_path: Path) -> None:
@@ -233,3 +241,43 @@ def test_summary_counts_per_area() -> None:
     reports = [ep.ChunkReport(a, "ok", rows=720), ep.ChunkReport(b, "failed", message="x")]
     assert ep.summarize(reports) == ["DK_1     chunks=2 ok=1 empty=0 failed=1 rows=720"]
     assert "failed" in reports[1].line() and "rows=720" in reports[0].line()
+
+
+# ---------- auction sequences ----------
+
+
+def test_sequence_filter_is_sent_only_for_areas_that_have_one(tmp_path: Path) -> None:
+    # The client records the request and then fails, so no database is needed: only the parameters matter.
+    client = FakeClient(EntsoeError("stop"), EntsoeError("stop"))
+    ep.load_chunk(client, FakeConn().begin, CHUNK_SEQ1, raw_dir=tmp_path, table=TEMP)
+    ep.load_chunk(client, FakeConn().begin, CHUNK, raw_dir=tmp_path, table=TEMP)
+    key = "classificationSequence_AttributeInstanceComponent.position"
+    assert client.calls[0][0][key] == 1
+    assert key not in client.calls[1][0]
+
+
+class FakeConn:
+    """A begin() that must never be used: the failing chunks below have to stop before any write."""
+
+    @contextmanager
+    def begin(self) -> Iterator[Any]:
+        raise AssertionError("no database write expected")
+        yield
+
+
+def test_two_sequences_without_a_configured_sequence_fail_the_chunk(tmp_path: Path) -> None:
+    report = ep.load_chunk(FakeClient(xml("two_series_same_interval.xml")), FakeConn().begin, CHUNK, raw_dir=tmp_path, table=TEMP)
+    assert report.status == "failed" and report.rows == 0
+    assert "UnexpectedSequenceError" in report.message and "['1', '2']" in report.message
+    assert "zones.yaml" in report.message and "nothing loaded" in report.message
+
+
+def test_other_sequence_in_the_answer_fails_even_when_one_was_requested(tmp_path: Path) -> None:
+    report = ep.load_chunk(FakeClient(xml("two_series_same_interval.xml")), FakeConn().begin, CHUNK_SEQ1, raw_dir=tmp_path, table=TEMP)
+    assert report.status == "failed"
+    assert "sequence 1 was requested" in report.message and "['2']" in report.message
+
+
+def test_a_single_matching_sequence_is_accepted(conn: Connection, tmp_path: Path) -> None:
+    report = ep.load_chunk(FakeClient(xml("single_sequence_1.xml")), begin_on(conn), CHUNK_SEQ1, raw_dir=tmp_path, table=TEMP)
+    assert report.status == "ok" and report.rows == 22

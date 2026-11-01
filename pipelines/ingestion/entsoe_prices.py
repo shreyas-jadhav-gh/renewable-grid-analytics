@@ -59,6 +59,10 @@ class DuplicateSeriesError(PriceParseError):
     """Two TimeSeries have the same key and cover the same interval, so they cannot be told apart."""
 
 
+class UnexpectedSequenceError(PriceParseError):
+    """The answer holds auction sequences we did not ask for, so we would load a non-SDAC price."""
+
+
 @dataclass
 class ParseResult:
     """Rows of one document plus what the parser noticed, so the loader can log it per month."""
@@ -68,6 +72,7 @@ class ParseResult:
     missing_positions: int = 0  # A01 gaps (left as gaps)
     filled_positions: int = 0  # A03 repeats (a missing position repeats the previous value)
     warnings: list[str] = field(default_factory=list)
+    sequences: set[str] = field(default_factory=set)  # auction sequences in the document; '-' = no sequence element
 
 
 def _empty_rows() -> pd.DataFrame:
@@ -183,6 +188,7 @@ def parse_price_document(xml: bytes | str) -> ParseResult:
     records: list[tuple[datetime, int, str, float, str]] = []
     for ts in (c for c in root if _local(c.tag) == "TimeSeries"):
         result.n_timeseries += 1
+        result.sequences.add(_text(ts, "classificationSequence_AttributeInstanceComponent.position", required=False) or "-")
         currency = _text(ts, "currency_Unit.name")
         unit = _text(ts, "price_Measure_Unit.name")
         curve = _text(ts, "curveType")
@@ -221,6 +227,7 @@ class Chunk:
     area: str
     start: datetime
     end: datetime
+    sequence: int | None = None  # auction sequence to request; None = no filter (from zones.yaml)
 
     @property
     def month(self) -> str:
@@ -273,12 +280,34 @@ def plan_chunks(
             if end is not None:
                 hi = min(hi, end)
             if lo < hi:
-                chunks += [Chunk(zone.id, window.area, a, b) for a, b in split_months(lo, hi)]
+                chunks += [Chunk(zone.id, window.area, a, b, window.sequence) for a, b in split_months(lo, hi)]
     return chunks, skipped
 
 
+def check_sequences(chunk: Chunk, parsed: ParseResult) -> None:
+    """Refuse an answer that holds auction sequences we did not choose (raises UnexpectedSequenceError).
+
+    Why: DE_LU carries two parallel auctions; loading both would mix the SDAC price with another
+    auction's. Without a configured sequence, more than one in the answer is an error; with one, any
+    other sequence in the answer is an error (a document with no sequence element is accepted).
+    """
+    where = f"{chunk.area} {chunk.month}"
+    if chunk.sequence is None:
+        if len(parsed.sequences) > 1:
+            raise UnexpectedSequenceError(
+                f"{where}: the answer has {len(parsed.sequences)} sequences {sorted(parsed.sequences)} but no "
+                f"`sequence:` is set for this area in zones.yaml; nothing loaded"
+            )
+        return
+    other = parsed.sequences - {str(chunk.sequence), "-"}
+    if other:
+        raise UnexpectedSequenceError(
+            f"{where}: sequence {chunk.sequence} was requested but the answer also has {sorted(other)}; nothing loaded"
+        )
+
+
 def price_params(area: str, sequence: int | None = None) -> dict[str, str | int]:
-    """Document parameters for day-ahead prices of one area. `sequence` is only for exploring DE_LU."""
+    """Document parameters for day-ahead prices of one area; `sequence` (from zones.yaml) adds the filter."""
     code = Area[area].code
     params: dict[str, str | int] = {
         "documentType": "A44",
@@ -377,7 +406,6 @@ def load_chunk(
     chunk: Chunk,
     raw_dir: Path = RAW_DIR,
     table: str = TARGET_TABLE,
-    sequence: int | None = None,
 ) -> ChunkReport:
     """Fetch, save the raw XML, parse, and replace the chunk's rows. Never raises for data or API problems.
 
@@ -387,10 +415,11 @@ def load_chunk(
     try:
         fetched_at = datetime.now(UTC)
         response: RawResponse = client.fetch(
-            price_params(chunk.area, sequence), chunk.start - REQUEST_PADDING, chunk.end + REQUEST_PADDING
+            price_params(chunk.area, chunk.sequence), chunk.start - REQUEST_PADDING, chunk.end + REQUEST_PADDING
         )
         path = save_raw(response.content, raw_path(chunk, fetched_at, raw_dir))  # raw first, then parse
         parsed = parse_price_document(response.content)
+        check_sequences(chunk, parsed)
         inside = (parsed.rows["utc_timestamp"] >= pd.Timestamp(chunk.start)) & (
             parsed.rows["utc_timestamp"] < pd.Timestamp(chunk.end)
         )
