@@ -9,7 +9,7 @@
 | Source | Content | Period used | Access |
 |---|---|---|---|
 | Open Power System Data (OPSD), time series package, hourly, single-index CSV | Load, day-ahead price, wind and solar generation per zone | 2014-12-31 23:00 UTC to 2020-09-30 23:00 UTC | Free download, https://data.open-power-system-data.org/ |
-| ENTSO-E Transparency Platform, Restful API | Load, generation by production type, day-ahead prices | From 30 Sep 2020; German price for the whole period | Free, token granted 12 Oct 2026 |
+| ENTSO-E Transparency Platform, Restful API | Load, generation by production type, day-ahead prices | From 1 Sep 2020 (September 2020 is the overlap check); German prices and all day-ahead forecasts (load, wind, solar) for the whole period | Free, token granted 12 Oct 2026 |
 | Open-Meteo, archive API | Wind speed, solar radiation | Matches grid data period | Free, no key for non-commercial use |
 
 ## 2. File overview (OPSD)
@@ -87,7 +87,7 @@ Statistics are over the whole file, 2015 to September 2020.
 | IT_NORD never prices below zero | Minimum price 0.00 | Report as an observation; cause not verified |
 | Technologies too small for a value factor | IT_NORD wind max 98 MW; NO_2 has no solar series; DK_1 solar small | Compute value factors only where the technology is material (section 7) |
 | API returns local time | ENTSO-E timestamps carry the zone's UTC offset | Convert to UTC immediately after ingestion |
-| Mixed resolution, varying by zone and day | Day-ahead prices (and some load series) are 15-minute from 2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (with some days published hourly again) and from 2025-09-30 22:00 UTC in DE_LU and DK_1. Before 2025-09-30 22:00 UTC the 15-minute values of IT_NORD and NO_2 are hourly prices repeated four times (all four quarter-hours identical in every checked hour) | Use `resolution_minutes` per row, never a date. Keep raw values; average to hourly in the clean layer; record `mtu_minutes` |
+| Mixed resolution, varying by zone and day | Day-ahead prices are 15-minute from 2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (with some days published hourly again) and from 2025-09-30 22:00 UTC in DE_LU and DK_1. Before 2025-09-30 22:00 UTC the 15-minute values of IT_NORD and NO_2 are hourly prices repeated four times (all four quarter-hours identical in every checked hour) | Use `resolution_minutes` per row, never a date. Keep raw values; average to hourly in the clean layer; record `mtu_minutes`. Load and generation resolution is checked per series at ingestion |
 | API and OPSD prices identical in September 2020 | 719 overlapping hours for DK_1, maximum difference 0.0 | Expected, since OPSD draws much of its data from ENTSO-E; this tests OPSD's processing, not ENTSO-E's accuracy |
 
 ## 7. Derived metrics and flags (analytics layer)

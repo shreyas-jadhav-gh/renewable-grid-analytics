@@ -57,12 +57,12 @@ Sources:
 
 Integration rules:
 - Where OPSD and the API overlap, the API wins; the overlap is a consistency check (DK_1 Sep 2020: 719/719 matched).
-- Resolution varies by zone and day; it is not one date. Day-ahead prices (and some load series) are 15-minute from
+- Resolution varies by zone and day; it is not one date. Day-ahead prices are 15-minute from
   2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (with some days published hourly again), and from
   2025-09-30 22:00 UTC in DE_LU and DK_1. Code must use `resolution_minutes` per row, never a date. Before
   2025-09-30 22:00 UTC the 15-minute values of IT_NORD and NO_2 are hourly prices repeated four times (all four
   quarter-hours identical in every checked hour). Keep raw, average to hourly in the clean layer, record the original
-  resolution in `mtu_minutes`.
+  resolution in `mtu_minutes`. Load and generation resolution is checked per series at ingestion.
 
 ## Architecture
 

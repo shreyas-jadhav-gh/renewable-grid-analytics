@@ -4,7 +4,7 @@
 **Programme:** M.Tech (AIML), Symbiosis Institute of Technology, Pune
 **Courses:** Data Engineering Essentials + Exploratory Data Analysis (common capstone)
 **Project ID:** 7 | Energy & Smart Grid Analytics | SDG 7
-**Last updated:** 21 October 2026 (added Apache Spark, two machine-learning components and a novelty comparison, after feedback from other groups' reviews and the course guidelines)
+**Last updated:** 2 November 2026 (aligned with `CLAUDE.md`, `config/zones.yaml` and the data dictionary; on 21 October 2026 Apache Spark, two machine-learning components and a novelty comparison were added, after feedback from other groups' reviews and the course guidelines)
 
 ## 1. Problem framing
 
@@ -22,7 +22,7 @@ Electricity prices in Europe are set per **bidding zone**, not per country. Germ
 | Germany (`DE_AT_LU`, then `DE_LU`) | Wind, solar and coal; Europe's largest market | Committed | 2015 to present; price from the API (see 5.2) |
 | `IT_NORD` Northern Italy | Solar and gas | Committed | 2015 to present |
 | `NO_2` Southern Norway | Hydro-dominated price contrast | Committed | 2015 to present (no solar series; small wind) |
-| `GB_GBN` Great Britain | Offshore wind and gas | Stretch: historical comparison | 2015 to Sep 2020 unless ENTSO-E carries it later |
+| `GB_GBN` Great Britain | Offshore wind and gas | Stretch: historical comparison | 2015 to Sep 2020, from OPSD only (`api: false` in `config/zones.yaml`) |
 
 This replaces the earlier five-zone plan.
 
@@ -31,20 +31,20 @@ This replaces the earlier five-zone plan.
 | Layer | Source | Period | Status |
 |---|---|---|---|
 | Batch history | Open Power System Data, hourly time series CSV | 2015 to 30 Sep 2020 | Downloaded and inspected |
-| Recent data | ENTSO-E Transparency Platform REST API (entsoe-py) | 30 Sep 2020 onwards; German price for the whole period | API access granted 12 Oct 2026; token in `.env`, never in git; test calls passed |
+| Recent data | ENTSO-E Transparency Platform REST API (entsoe-py) | From 1 Sep 2020 (September 2020 is the overlap check); German prices and all day-ahead forecasts (load, wind, solar) for the whole period | API access granted 12 Oct 2026; token in `.env`, never in git; test calls passed |
 | Weather | Open-Meteo archive API | Matches grid data period | Not yet pulled |
 
 ## 5. Integration rules
 
 ### 5.1 OPSD to API handover
 - OPSD is treated as complete up to 22:00 UTC on 30 Sep 2020. Its final row (23:00 UTC) is only partly populated and has no prices.
-- The API is pulled from 30 Sep 2020 and takes precedence in the overlap.
+- The API is pulled from 1 Sep 2020, so September 2020 overlaps OPSD and serves as the consistency check. Where both sources have a value, the API wins. GB is never pulled (`api: false`).
 - Overlap hours are a consistency check. For DK_1 in September 2020, 719 overlapping price hours matched exactly. This is expected, because OPSD draws much of its data from ENTSO-E.
 - The API returns local time. Everything is converted to UTC immediately after ingestion.
-- The European day-ahead market (SDAC) moved to 15-minute prices for delivery from 1 October 2025. The pipeline keeps the raw 15-minute values and averages them to hourly for the processed dataset. Load can also arrive in 15-minute steps for some zones and is treated the same way.
+- Resolution varies by zone and day, so code uses `resolution_minutes` per row and never a date. Day-ahead prices are 15-minute from 2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (some days are published hourly again) and from 2025-09-30 22:00 UTC in DE_LU and DK_1. Before 2025-09-30 22:00 UTC, the 15-minute values of IT_NORD and NO_2 are hourly prices repeated four times (all four quarter-hours identical in every checked hour). Raw values are kept and averaged to hourly in the clean layer, and the original resolution is recorded in `mtu_minutes`. Load and generation resolution is checked per series at ingestion.
 
 ### 5.2 German price
-- The German price comes from the API for the whole period: joint zone `DE_AT_LU` until 21:00 UTC on 30 Sep 2018, then `DE_LU` from 22:00 UTC.
+- The German price comes from the API for the whole period: joint zone `DE_AT_LU` until 21:00 UTC on 30 Sep 2018, then `DE_LU` from 22:00 UTC. For `DE_LU` the loader takes only sequence 1 (the SDAC day-ahead price) of the two parallel auctions the API returns. For DK_1, the duplicate sequence 2 that appears from 2026 is dropped after a tolerance check against the main series.
 - The OPSD Austrian column (`AT_price_day_ahead`) is **not** used as a German price. All its values are whole numbers, and it differed from the API joint-zone price by about 6.4 EUR/MWh on average over the 46 hours compared. (This replaces the earlier stitching idea.)
 - `DE_LU_price_day_ahead` in OPSD is empty at 22:00 UTC on 30 Sep 2018; the API fills it.
 - German load, wind and solar come from the OPSD national `DE_` columns, which exclude Luxembourg (0.0 to 0.2% missing).
@@ -73,12 +73,12 @@ The project has two separate pipelines. The DEE pipeline produces the processed 
 ### 7.1 Data engineering (DEE) pipeline
 1. **Sources:** OPSD CSV (batch), ENTSO-E API (micro-batch: hourly load and generation, daily prices), Open-Meteo.
 2. **Ingestion:** Python scripts (requests, entsoe-py); zones from a config file; throttled to 6 to 7 requests per second with retries; raw files kept untouched.
-3. **Cleaning and validation (Apache Spark, PySpark in local mode):** UTC conversion; 15-minute values averaged to hourly; expected vs actual timestamps; duplicates and daylight-saving hours; outliers; OPSD vs API overlap; marker columns for filled values; **Isolation Forest** anomaly flags (reviewed, never deleted automatically); quality report per series.
+3. **Cleaning and validation (Apache Spark, PySpark in local mode):** UTC conversion; values averaged to hourly using `resolution_minutes` per row (original resolution kept in `mtu_minutes`); expected vs actual timestamps; duplicates and daylight-saving hours; outliers; OPSD vs API overlap; marker columns for filled values; **Isolation Forest** anomaly flags (reviewed, never deleted automatically); quality report per series.
 4. **Storage:** PostgreSQL database `grid_analytics` with raw, clean and analytics tables.
 5. **Processing:** Spark SQL aggregations for the KPIs in section 8.3, written to PostgreSQL.
 6. **Processed dataset:** one hourly table per zone in UTC with price, load, wind, solar, weather, quality and regime flags, and derived KPIs.
 
-Orchestration: Apache Airflow DAG (fallback: scheduled Python script). Optional, budget-capped S3 copy of raw files only if time allows.
+Orchestration: Apache Airflow DAG (fallback: scheduled Python script). No cloud service is used.
 
 **Why Spark:** the course guidelines ask for Spark/Databricks or other distributed processing "where justified". For the four zones studied (about 100,000 hourly rows per series, 2015 to 2026), pandas alone would cope. Spark is justified by the design target: all European bidding zones at 15-minute resolution. It runs in local mode on the laptop at no cost, and the same code can run on a cluster or Databricks. Fallback: the same steps in pandas if Spark setup fails on Windows.
 
@@ -113,7 +113,7 @@ The earlier question "Do weather variables track wind and solar output?" is now 
 - **Negative prices:** two thresholds, any negative and at or below -100 EUR/MWh, following [8]; conditions examined by hour, weekday and residual load. Negative prices stay in every sample (unlike [3]).
 - **Explainable ML price model:** LightGBM [15] predicts each hour's price from wind, solar, load, hour, weekday and month, per zone. Target: price minus its monthly average (so slow fuel-cost shifts do not dominate). Train 2015 to 2022, tune on 2023, test on 2024 onwards (no random split: neighbouring hours would leak). Baselines: linear regression and same-hour-last-week (MAE, RMSE). SHAP [16] shows how much wind and solar moved each hour's modelled price, per zone and year. Extends the boosting approach of [3]. SHAP explains the model, not causation.
 - **Anomaly detection:** Isolation Forest [17] in the DEE quality layer scores each hour on its combination of price, load, wind, solar and time; flags go to the quality report for review. Checked against known issues (GB 999 spikes, zero stretches, night-time solar).
-- **Regime flags:** the October 2018 German zone split and the October 2025 move to 15-minute day-ahead prices are marked and analysed as breaks.
+- **Regime flags:** the October 2018 German zone split and the price resolution per row (`resolution_minutes`) are marked and analysed. The move to 15-minute prices happens on different dates in different zones (see 5.1).
 
 ### 8.3 KPIs (computed with Spark SQL in the DEE pipeline)
 - Variable renewable share (wind + solar) of load
@@ -133,7 +133,7 @@ The earlier question "Do weather variables track wind and solar output?" is now 
 - No fuel or CO2 prices in our sources; month-by-year effects absorb slow-moving costs only partly.
 - The 2021 to 2022 gas price crisis confounds the before and after 2020 comparison.
 - OPSD starts in 2015, so 2010 to 2014 estimates cannot be reproduced.
-- Prices are 15-minute from October 2025; hourly averages smooth out swings within the hour.
+- Prices are 15-minute in some zones from late 2024 or 2025 (dates in 5.1). Hourly averages smooth out swings within the hour, but only from 2025-09-30 22:00 UTC do the quarter-hours differ within the hour in all four zones.
 - Results describe associations, not causal effects; SHAP explains the model's behaviour, not causation.
 
 ## 9. Out of scope
@@ -143,6 +143,8 @@ The earlier question "Do weather variables track wind and solar output?" is now 
 - Causal claims.
 - Fuel and CO2 price data collection.
 - Real-time streaming (Kafka, Flink) and a managed Spark cluster (Databricks): future scope.
+
+**Rejected on purpose:** the OPSD Austrian price column (whole numbers, about 6.4 EUR/MWh off), NASA POWER, any cloud service (no S3, no Databricks), streaming (no Kafka/Flink).
 
 ## 10. Literature basis
 
@@ -177,7 +179,6 @@ Full citations are in the Phase 1 deck (section 9).
 
 ## 11. Open items to verify
 
-- Whether Great Britain is on ENTSO-E after 2020; if not, `GB_GBN` stays historical only.
 - GB price currency, and whether the 999 spikes and 0.0 stretches are real or artefacts.
 - Load and generation units (MW inferred from magnitudes) against the OPSD documentation.
 - ENTSO-E data completeness for each zone from Oct 2020 onwards.
@@ -188,6 +189,6 @@ Full citations are in the Phase 1 deck (section 9).
 
 - Apache Spark (PySpark, local mode; needs Java), LightGBM, SHAP, scikit-learn
 
-- PostgreSQL 18.6 (the server version the code connects to; local), database `grid_analytics`
+- PostgreSQL 18.6 (the server version the code connects to; local), database `grid_analytics`, schemas `raw`, `clean`, `analytics`. The pipeline logs in as the dedicated `grid_pipeline` role, not as `postgres`.
 - Python virtual environment; packages pinned in `requirements.txt`
-- `.env` holds `DB_PASSWORD` and `ENTSOE_API_KEY` and is never committed; `data/` is excluded from git
+- `.env` holds `ENTSOE_API_KEY`, `PIPELINE_DB_USER` and `PIPELINE_DB_PASSWORD`, plus `DB_PASSWORD` (admin, used only by `pipelines/test_db_connection.py`). It is never committed; `data/` is excluded from git
