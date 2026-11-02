@@ -31,14 +31,14 @@ This replaces the earlier five-zone plan.
 | Layer | Source | Period | Status |
 |---|---|---|---|
 | Batch history | Open Power System Data, hourly time series CSV | 2015 to 30 Sep 2020 | Downloaded and inspected |
-| Recent data | ENTSO-E Transparency Platform REST API (entsoe-py) | From 1 Sep 2020 (September 2020 is the overlap check); German prices and all day-ahead forecasts (load, wind, solar) for the whole period | API access granted 12 Oct 2026; token in `.env`, never in git; test calls passed |
+| Recent data | ENTSO-E Transparency Platform REST API (entsoe-py) | Prices from 1 Sep 2020 (September 2020 is the overlap check), German prices for the whole period; actual load, actual generation by type and day-ahead forecasts (load, wind, solar) for every zone over its whole range from 2015. OPSD is a validation source for load, wind and solar | API access granted 12 Oct 2026; token in `.env`, never in git; test calls passed |
 | Weather | Open-Meteo archive API | Matches grid data period | Not yet pulled |
 
 ## 5. Integration rules
 
 ### 5.1 OPSD to API handover
 - OPSD is treated as complete up to 22:00 UTC on 30 Sep 2020. Its final row (23:00 UTC) is only partly populated and has no prices.
-- The API is pulled from 1 Sep 2020, so September 2020 overlaps OPSD and serves as the consistency check. Where both sources have a value, the API wins. GB is never pulled (`api: false`).
+- The API is pulled from 1 Sep 2020, so September 2020 overlaps OPSD and serves as the consistency check. For prices, where both sources have a value, the API wins. Load, generation and forecasts are taken from the API for the whole range from 2015, and OPSD only validates them (and is GB's only source). GB is never pulled (`api: false`). Raw values are stored as published; nothing is spliced or scaled.
 - Overlap hours are a consistency check. For DK_1 in September 2020, 719 overlapping price hours matched exactly. This is expected, because OPSD draws much of its data from ENTSO-E.
 - The API returns local time. Everything is converted to UTC immediately after ingestion.
 - Resolution varies by zone and day, so code uses `resolution_minutes` per row and never a date. Day-ahead prices are 15-minute from 2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (some days are published hourly again) and from 2025-09-30 22:00 UTC in DE_LU and DK_1. Before 2025-09-30 22:00 UTC, the 15-minute values of IT_NORD and NO_2 are hourly prices repeated four times (all four quarter-hours identical in every checked hour). Raw values are kept and averaged to hourly in the clean layer, and the original resolution is recorded in `mtu_minutes`. Load and generation resolution is checked per series at ingestion.
@@ -47,7 +47,7 @@ This replaces the earlier five-zone plan.
 - The German price comes from the API for the whole period: joint zone `DE_AT_LU` until 21:00 UTC on 30 Sep 2018, then `DE_LU` from 22:00 UTC. For `DE_LU` the loader takes only sequence 1 (the SDAC day-ahead price) of the two parallel auctions the API returns. For DK_1, the duplicate sequence 2 that appears from 2026 is dropped after a tolerance check against the main series.
 - The OPSD Austrian column (`AT_price_day_ahead`) is **not** used as a German price. All its values are whole numbers, and it differed from the API joint-zone price by about 6.4 EUR/MWh on average over the 46 hours compared. (This replaces the earlier stitching idea.)
 - `DE_LU_price_day_ahead` in OPSD is empty at 22:00 UTC on 30 Sep 2018; the API fills it.
-- German load, wind and solar come from the OPSD national `DE_` columns, which exclude Luxembourg (0.0 to 0.2% missing).
+- German load, wind, solar and the day-ahead forecasts come from the API area `DE` (Germany only; it equals the sum of the four control areas to the last decimal), not from `DE_AT_LU` / `DE_LU`, which include Austria or Luxembourg. The OPSD national `DE_` columns (which exclude Luxembourg, 0.0 to 0.2% missing) are the validation source. Measured over September 2020 (719 matched hours, German series, hourly means of the API's 15-minute values): API `DE` vs OPSD gives load +2.1% (mean absolute difference 1,196 MW, cause not yet explained), wind -0.7% and solar +0.9% (mean hourly ratios; mean absolute differences 63 MW and 43 MW). Luxembourg (`DE_LU` minus `DE`) adds 1.0% to load (399 to 720 MW); Austria (`DE_AT_LU` vs `DE`, one day, 2016-06-15) adds 13% to load and 23% to the onshore wind forecast. This is a documented difference between the two sources (OPSD validates the API). Our German series is API-only, so it has no OPSD-to-API step; nothing is corrected.
 - The October 2018 split is flagged as a **regime break** in the German series.
 
 ## 6. Findings from inspecting the OPSD file

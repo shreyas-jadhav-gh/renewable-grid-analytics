@@ -12,6 +12,13 @@
 #   with the columns we want. A measure that is missing from a zone's mapping means "not loaded from
 #   OPSD for this zone". Allowed measures: price_day_ahead, load_actual, wind_generation,
 #   solar_generation.
+# - `psr_types` (per zone): ENTSO-E production types requested for actual generation: B16 solar,
+#   B18 wind offshore, B19 wind onshore. A type a zone does not publish returns an empty answer, which
+#   the loader logs and does not write. Probed 2020-09-15 and 2026-10-14: IT_NORD has B16/B19 only,
+#   NO_2 has B19 (B18 only as zeros in 2026), so a missing type is expected, not an error.
+# - `quantities_areas` (optional per zone, same shape as `entsoe_areas` but without `sequence`): the
+#   ENTSO-E area used for load, generation and day-ahead forecasts. If absent, `entsoe_areas` is used.
+#   Prices always use `entsoe_areas`.
 
 global:
   # Start of the last complete OPSD hour: OPSD is complete for hours whose start is <= this value.
@@ -19,9 +26,10 @@ global:
   opsd_last_complete_utc: "2020-09-30T22:00:00Z"
   # The downloaded OPSD hourly CSV (git-ignored), relative to the repo root.
   opsd_csv_path: "data/raw/time_series_60min_singleindex.csv"
-  # Start of the overlap window, so there is no gap at the OPSD -> API handover.
-  # This applies to series that OPSD also has. German prices and ALL day-ahead forecasts (load, wind,
-  # solar) come from the API for the whole period, independent of api_from.
+  # Start of the price overlap window, so there is no gap at the OPSD -> API handover for prices.
+  # Only prices are clipped to it: German prices, ALL actual load and generation, and ALL day-ahead
+  # forecasts (load, wind, solar) come from the API for each zone's whole range from 2015.
+  # OPSD then serves as a validation source for load, wind and solar (and is GB's only source).
   api_from: "2020-09-01T00:00:00Z"
   # OPSD vs API consistency check. Only hours present in both sources are compared.
   overlap_check:
@@ -43,6 +51,7 @@ zones:
       load_actual: DK_1_load_actual_entsoe_transparency
       wind_generation: DK_1_wind_generation_actual
       solar_generation: DK_1_solar_generation_actual
+    psr_types: [B16, B18, B19]
     entsoe_areas:
       - area: DK_1
         start: "2015-01-01T00:00:00Z"
@@ -59,12 +68,19 @@ zones:
     role: core
     # OPSD national DE_ columns for load, wind and solar. They exclude Luxembourg.
     # No price_day_ahead here on purpose: the German price comes from the API for the whole period.
-    # NOTE (Luxembourg load break): OPSD DE_ load excludes Luxembourg, while API load for DE_LU
-    # includes it, so the series may step at the OPSD -> API handover. Stored as is; decide later.
+    # Luxembourg/Austria breaks (measured, see docs/data_dictionary.md): API DE_LU includes Luxembourg
+    # (load +1.0%) and DE_AT_LU includes Austria (load +13%, onshore wind forecast +23%). So all
+    # quantities of this zone use Area.DE (Germany only = the four control areas) for the whole range.
+    # Prices keep DE_AT_LU / DE_LU below: that is the bidding zone.
     opsd_measures:
       load_actual: DE_load_actual_entsoe_transparency
       wind_generation: DE_wind_generation_actual
       solar_generation: DE_solar_generation_actual
+    psr_types: [B16, B18, B19]
+    quantities_areas:
+      - area: DE
+        start: "2015-01-01T00:00:00Z"
+        end: null
     entsoe_areas:
       - area: DE_AT_LU            # joint zone until the split
         start: "2015-01-01T00:00:00Z"
@@ -89,6 +105,7 @@ zones:
       load_actual: IT_NORD_load_actual_entsoe_transparency
       wind_generation: IT_NORD_wind_onshore_generation_actual
       solar_generation: IT_NORD_solar_generation_actual
+    psr_types: [B16, B18, B19]
     entsoe_areas:
       - area: IT_NORD
         start: "2015-01-01T00:00:00Z"
@@ -103,6 +120,7 @@ zones:
       price_day_ahead: NO_2_price_day_ahead
       load_actual: NO_2_load_actual_entsoe_transparency
       wind_generation: NO_2_wind_onshore_generation_actual
+    psr_types: [B16, B18, B19]
     entsoe_areas:
       - area: NO_2
         start: "2015-01-01T00:00:00Z"

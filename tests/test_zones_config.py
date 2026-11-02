@@ -181,3 +181,50 @@ def test_the_kept_sequence_cannot_also_be_ignored(tmp_path: Path) -> None:
     f.write_text(_zones_text_with("        sequence: 1", "        sequence: 1\n        ignore_sequences: [1]"), encoding="utf-8")
     with pytest.raises(ValueError, match="cannot also be in ignore_sequences"):
         load_zones(f)
+
+
+# ---------- psr_types and quantities_areas ----------
+
+
+def test_every_api_zone_requests_all_three_production_types_and_gb_none() -> None:
+    cfg = load_zones()
+    for z in cfg.zones:
+        assert z.psr_types == (() if not z.api else ("B16", "B18", "B19")), z.id
+
+
+def test_german_quantities_use_the_germany_only_area_for_the_whole_range() -> None:
+    de = load_zones().zone("DE")
+    (window,) = de.quantity_windows
+    assert (window.area, window.start, window.end) == ("DE", datetime(2015, 1, 1, tzinfo=UTC), None)
+    # prices keep the two bidding zones
+    assert [a.area for a in de.entsoe_areas] == ["DE_AT_LU", "DE_LU"]
+
+
+def test_other_zones_use_their_price_areas_for_quantities() -> None:
+    cfg = load_zones()
+    for zone_id in ("DK_1", "IT_NORD", "NO_2", "GB_GBN"):
+        z = cfg.zone(zone_id)
+        assert z.quantities_areas == () and z.quantity_windows == z.entsoe_areas
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["[B16, B99]", "[]", "[B16, B16]", "B16", '["b16"]'],
+    ids=["unknown-code", "empty", "repeated", "bare-string", "lowercase"],
+)
+def test_psr_types_must_be_known_codes_without_repeats(tmp_path: Path, bad: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("    psr_types: [B16, B18, B19]", f"    psr_types: {bad}"), encoding="utf-8")
+    with pytest.raises(ValueError, match="psr_types"):
+        load_zones(f)
+
+
+def test_quantities_areas_cannot_carry_price_sequence_settings(tmp_path: Path) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(
+        _zones_text_with('      - area: DE\n        start: "2015-01-01T00:00:00Z"\n        end: null\n',
+                         '      - area: DE\n        start: "2015-01-01T00:00:00Z"\n        end: null\n        sequence: 1\n'),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="quantities_areas"):
+        load_zones(f)

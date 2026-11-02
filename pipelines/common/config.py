@@ -114,6 +114,45 @@ def _parse_opsd_measures(zone_id: str, value: Any) -> Mapping[str, str]:
     return MappingProxyType(dict(value))
 
 
+PSR_TYPES = ("B16", "B18", "B19")  # ENTSO-E production types we load: solar, wind offshore, wind onshore
+
+
+def _parse_psr_types(zone_id: str, value: Any) -> tuple[str, ...]:
+    """Read the optional per-zone `psr_types` list; missing means 'no generation request for this zone'.
+
+    Why strict: a typo'd code would be sent to the API and come back empty, which the loader treats
+    as 'this zone has no such series', so the series would silently never load.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"Zone {zone_id}: psr_types must be a non-empty list, got {value!r}")
+    unknown = [v for v in value if v not in PSR_TYPES]
+    if unknown:
+        raise ValueError(f"Zone {zone_id}: unknown psr_types {unknown}; allowed: {list(PSR_TYPES)}")
+    if len(set(value)) != len(value):
+        raise ValueError(f"Zone {zone_id}: psr_types lists a type twice: {value!r}")
+    return tuple(value)
+
+
+def _parse_windows(zone_id: str, items: list[dict[str, Any]], key: str, allow_sequence: bool) -> tuple[AreaWindow, ...]:
+    """Parse a list of area windows; `quantities_areas` may not carry auction-sequence settings."""
+    windows = []
+    for a in items:
+        if not allow_sequence and ("sequence" in a or "ignore_sequences" in a):
+            raise ValueError(f"Zone {zone_id}: {key} cannot have sequence or ignore_sequences (they are for prices)")
+        windows.append(
+            AreaWindow(
+                a["area"],
+                parse_utc(a["start"]),
+                _parse_optional_utc(a["end"]),
+                _parse_sequence(zone_id, a.get("sequence")),
+                _parse_ignore_sequences(zone_id, a.get("ignore_sequences"), a.get("sequence")),
+            )
+        )
+    return tuple(windows)
+
+
 @dataclass(frozen=True)
 class AreaWindow:
     """An ENTSO-E area valid over the half-open range [start, end). end=None means ongoing."""
@@ -139,6 +178,13 @@ class Zone:
     start: datetime
     end: datetime | None
     api: bool = True  # False = never load this zone from the ENTSO-E API (see zones.yaml)
+    psr_types: tuple[str, ...] = ()  # production types requested for actual generation
+    quantities_areas: tuple[AreaWindow, ...] = ()  # areas for load/generation/forecasts; empty = use entsoe_areas
+
+    @property
+    def quantity_windows(self) -> tuple[AreaWindow, ...]:
+        """The area windows to use for load, generation and forecasts (prices use `entsoe_areas`)."""
+        return self.quantities_areas or self.entsoe_areas
 
 
 @dataclass(frozen=True)
@@ -191,19 +237,12 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
             id=z["id"],
             role=z["role"],
             opsd_measures=_parse_opsd_measures(z["id"], z.get("opsd_measures")),
-            entsoe_areas=tuple(
-                AreaWindow(
-                    a["area"],
-                    parse_utc(a["start"]),
-                    _parse_optional_utc(a["end"]),
-                    _parse_sequence(z["id"], a.get("sequence")),
-                    _parse_ignore_sequences(z["id"], a.get("ignore_sequences"), a.get("sequence")),
-                )
-                for a in z["entsoe_areas"]
-            ),
+            entsoe_areas=_parse_windows(z["id"], z["entsoe_areas"], "entsoe_areas", allow_sequence=True),
             start=parse_utc(z["start"]),
             end=_parse_optional_utc(z["end"]),
             api=_parse_api_flag(z["id"], z.get("api")),
+            psr_types=_parse_psr_types(z["id"], z.get("psr_types")),
+            quantities_areas=_parse_windows(z["id"], z.get("quantities_areas") or [], "quantities_areas", allow_sequence=False),
         )
         for z in raw["zones"]
     )
