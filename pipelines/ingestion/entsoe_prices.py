@@ -10,15 +10,13 @@ data. Here every TimeSeries keeps its identity (`series_key`) and its native res
 from __future__ import annotations
 
 import argparse
-import io
 import logging
-import re
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -27,36 +25,41 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from pipelines.common import db
-from pipelines.common.config import DEFAULT_ZONES_PATH, ZonesConfig, load_zones, parse_utc
+from pipelines.common.config import ZonesConfig, load_zones
 from pipelines.ingestion.entsoe_client import EntsoeClient, EntsoeError, RawResponse, save_raw
+from pipelines.ingestion.entsoe_common import (  # noqa: F401  (re-exported: tests and callers use them from here)
+    REPO_ROOT,
+    REQUEST_PADDING,
+    BaseChunk,
+    BaseChunkReport,
+    DuplicateSeriesError,
+    EntsoeParseError,
+    local as _local,
+    next_month as _next_month,
+    parse_bound,
+    parse_period,
+    relative_path as _relative,
+    replace_rows,
+    split_months,
+    summarize,
+    text as _text,
+    unique_raw_path,
+)
 
 logger = logging.getLogger(__name__)
 
 ROW_COLUMNS = ["utc_timestamp", "resolution_minutes", "series_key", "value", "currency"]
-RESOLUTION_MINUTES = {"PT60M": 60, "PT15M": 15}  # anything else is an error: we do not guess
 EXPECTED_CURRENCY = "EUR"
 EXPECTED_UNIT = "MWH"  # how ENTSO-E writes MWh in price_Measure_Unit.name
 
 TARGET_TABLE = "raw.entsoe_day_ahead_prices"
-REPO_ROOT = DEFAULT_ZONES_PATH.parents[1]
 DDL_PATH = REPO_ROOT / "sql" / "003_raw_entsoe_prices.sql"
 RAW_DIR = REPO_ROOT / "data" / "raw" / "entsoe" / "day_ahead_prices"
-# Ask for one day more on each side: ENTSO-E answers in local-day documents, so a request that starts
-# or ends mid-day can lose the edge hours (the same reason entsoe-py pads). Rows are cut back to the
-# chunk before writing; the raw file keeps everything that was received.
-REQUEST_PADDING = timedelta(days=1)
-_TABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$")
 
 
 # --- parser ---------------------------------------------------------------------------------------
 
-
-class PriceParseError(ValueError):
-    """The document is not a price document we can read exactly (unknown resolution, bad positions, ...)."""
-
-
-class DuplicateSeriesError(PriceParseError):
-    """Two TimeSeries have the same key and cover the same interval, so they cannot be told apart."""
+PriceParseError = EntsoeParseError  # same class on purpose: shared helpers raise it, price code catches it
 
 
 class UnexpectedSequenceError(PriceParseError):
@@ -95,32 +98,6 @@ def _empty_rows() -> pd.DataFrame:
     )
 
 
-def _local(tag: str) -> str:
-    """Tag name without its XML namespace, so the parser works for any document version."""
-    return tag.rsplit("}", 1)[-1]
-
-
-def _child(element: ET.Element, name: str) -> ET.Element | None:
-    return next((c for c in element if _local(c.tag) == name), None)
-
-
-def _text(element: ET.Element, name: str, required: bool = True) -> str | None:
-    child = _child(element, name)
-    if child is None or not (child.text or "").strip():
-        if required:
-            raise PriceParseError(f"<{name}> is missing in <{_local(element.tag)}>")
-        return None
-    return child.text.strip()
-
-
-def _utc(value: str) -> datetime:
-    """Parse '2020-09-14T22:00Z' to an aware UTC datetime; a value without Z or offset is refused."""
-    moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if moment.tzinfo is None:
-        raise PriceParseError(f"Timestamp {value!r} has no UTC marker")
-    return moment.astimezone(UTC)
-
-
 def _series_key(ts: ET.Element, currency: str, unit: str, curve: str) -> str:
     """Identify a series by what defines it (not by the document-local mRID, which can change per fetch)."""
     parts = [
@@ -132,49 +109,6 @@ def _series_key(ts: ET.Element, currency: str, unit: str, curve: str) -> str:
         curve,
     ]
     return "|".join(p or "-" for p in parts)
-
-
-def _parse_period(period: ET.Element, curve: str, result: ParseResult) -> list[tuple[datetime, int, float]]:
-    """Return (timestamp, resolution_minutes, value) for one Period, applying the curve-type rule."""
-    interval = _child(period, "timeInterval")
-    if interval is None:
-        raise PriceParseError("<Period> has no <timeInterval>")
-    start, end = _utc(_text(interval, "start")), _utc(_text(interval, "end"))
-    resolution_text = _text(period, "resolution")
-    if resolution_text not in RESOLUTION_MINUTES:
-        raise PriceParseError(f"Unsupported resolution {resolution_text!r}; known: {sorted(RESOLUTION_MINUTES)}")
-    minutes = RESOLUTION_MINUTES[resolution_text]
-    step = timedelta(minutes=minutes)
-    span = end - start
-    if span <= timedelta(0) or span % step:
-        raise PriceParseError(f"Period {start:%Y-%m-%dT%H:%MZ}..{end:%Y-%m-%dT%H:%MZ} is not a whole number of {resolution_text}")
-    n_positions = span // step
-
-    values: dict[int, float] = {}
-    for point in (c for c in period if _local(c.tag) == "Point"):
-        position = int(_text(point, "position"))
-        if not 1 <= position <= n_positions:
-            raise PriceParseError(f"Point position {position} is outside 1..{n_positions}")
-        if position in values:
-            raise PriceParseError(f"Point position {position} appears twice in one Period")
-        values[position] = float(_text(point, "price.amount"))
-
-    if curve == "A03":
-        # A03 = variable sized block: a missing position means "same value as the previous position".
-        if n_positions and 1 not in values:
-            raise PriceParseError("curveType A03 without position 1: there is no previous value to repeat")
-        previous = 0.0
-        for position in range(1, n_positions + 1):
-            if position in values:
-                previous = values[position]
-            else:
-                values[position] = previous
-                result.filled_positions += 1
-    elif curve == "A01":
-        result.missing_positions += n_positions - len(values)
-    else:
-        raise PriceParseError(f"Unsupported curveType {curve!r}; known: A01, A03")
-    return [(start + (p - 1) * step, minutes, v) for p, v in sorted(values.items())]
 
 
 def parse_price_document(xml: bytes | str) -> ParseResult:
@@ -205,7 +139,10 @@ def parse_price_document(xml: bytes | str) -> ParseResult:
             logger.warning(message)
         key = _series_key(ts, currency, unit, curve)
         for period in (c for c in ts if _local(c.tag) == "Period"):
-            for moment, minutes, value in _parse_period(period, curve, result):
+            points, missing, filled = parse_period(period, curve, "price.amount")
+            result.missing_positions += missing
+            result.filled_positions += filled
+            for moment, minutes, value in points:
                 records.append((moment, minutes, key, value, currency))
 
     if not records:
@@ -227,33 +164,11 @@ def parse_price_document(xml: bytes | str) -> ParseResult:
 
 
 @dataclass(frozen=True)
-class Chunk:
-    """One request: a zone's ENTSO-E area over the half-open UTC range [start, end), inside one UTC month."""
+class Chunk(BaseChunk):
+    """One price request: a zone's ENTSO-E area over the half-open UTC range [start, end), inside one UTC month."""
 
-    zone_id: str
-    area: str
-    start: datetime
-    end: datetime
     sequence: int | None = None  # auction sequence to request; None = no filter (from zones.yaml)
     ignore_sequences: tuple[int, ...] = ()  # sequences that may be dropped after the repeat check (zones.yaml)
-
-    @property
-    def month(self) -> str:
-        return f"{self.start:%Y-%m}"
-
-
-def _next_month(moment: datetime) -> datetime:
-    return datetime(moment.year + (moment.month == 12), moment.month % 12 + 1, 1, tzinfo=UTC)
-
-
-def split_months(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
-    """Cut [start, end) at UTC month boundaries; the first and last piece may be partial."""
-    pieces, current = [], start
-    while current < end:
-        upper = min(end, _next_month(current))
-        pieces.append((current, upper))
-        current = upper
-    return pieces
 
 
 def plan_chunks(
@@ -393,57 +308,21 @@ def replace_chunk_rows(
     empty answer must not wipe good data. The caller owns the transaction. `table` is a parameter so
     tests can aim it at a temp table.
     """
-    if not _TABLE_NAME.match(table):
-        raise ValueError(f"Refusing unsafe table name {table!r}")
-    if rows.empty:
-        return 0
-    out = rows.copy()
-    out["zone_id"], out["area"], out["source_file"] = chunk.zone_id, chunk.area, source_file
-    out["loaded_at"] = (loaded_at or datetime.now(UTC)).isoformat()
-    conn.exec_driver_sql(
-        f"DELETE FROM {table} WHERE zone_id = %s AND area = %s AND utc_timestamp >= %s AND utc_timestamp < %s",
-        (chunk.zone_id, chunk.area, chunk.start, chunk.end),
-    )
-    buf = io.StringIO()
-    out[WRITE_COLUMNS].to_csv(buf, index=False, header=False)
-    buf.seek(0)
-    with conn.connection.cursor() as cur:  # same DBAPI connection, so same transaction and temp tables
-        cur.copy_expert(f"COPY {table} ({', '.join(WRITE_COLUMNS)}) FROM STDIN WITH (FORMAT csv)", buf)
-    return len(out)
+    return replace_rows(conn, rows, chunk, source_file, table, WRITE_COLUMNS, loaded_at=loaded_at)
 
 
 # --- one chunk, end to end ------------------------------------------------------------------------
 
 
 @dataclass
-class ChunkReport:
-    """What happened to one chunk, for the log line and the final summary."""
+class ChunkReport(BaseChunkReport):
+    """What happened to one price chunk; `detail` holds the currencies."""
 
-    chunk: Chunk
-    status: str  # ok | empty | failed
-    rows: int = 0
-    resolutions: str = "-"
-    first: datetime | None = None
-    last: datetime | None = None
-    missing: int = 0
-    currencies: str = "-"
-    n_series: int = 0
-    message: str = ""
+    detail_label = "currency"
 
-    def line(self) -> str:
-        span = f"{self.first:%Y-%m-%dT%H:%MZ}..{self.last:%Y-%m-%dT%H:%MZ}" if self.first is not None else "-"
-        text = (
-            f"{self.chunk.area:8s} {self.chunk.month} {self.status:6s} rows={self.rows} res={self.resolutions} "
-            f"series={self.n_series} missing={self.missing} currency={self.currencies} {span}"
-        )
-        return f"{text} {self.message}".rstrip()
-
-
-def _relative(path: Path) -> str:
-    try:
-        return path.relative_to(REPO_ROOT).as_posix()
-    except ValueError:
-        return path.as_posix()
+    @property
+    def currencies(self) -> str:
+        return self.detail
 
 
 def load_chunk(
@@ -463,10 +342,7 @@ def load_chunk(
         response: RawResponse = client.fetch(
             price_params(chunk.area, chunk.sequence), chunk.start - REQUEST_PADDING, chunk.end + REQUEST_PADDING
         )
-        path = raw_path(chunk, fetched_at, raw_dir)
-        while path.exists():  # the Windows clock ticks in ~15 ms steps: never reuse (or overwrite) a name
-            fetched_at += timedelta(microseconds=1)
-            path = raw_path(chunk, fetched_at, raw_dir)
+        path, fetched_at = unique_raw_path(lambda t: raw_path(chunk, t, raw_dir), fetched_at)
         save_raw(response.content, path)  # raw first, then parse
         parsed = parse_price_document(response.content)
         check_sequences(chunk, parsed)
@@ -493,33 +369,13 @@ def load_chunk(
         first=rows["utc_timestamp"].min().to_pydatetime(),
         last=rows["utc_timestamp"].max().to_pydatetime(),
         missing=parsed.missing_positions,
-        currencies="/".join(sorted(rows["currency"].unique())),
+        detail="/".join(sorted(rows["currency"].unique())),
         n_series=rows["series_key"].nunique(),
         message=note,
     )
 
 
-def summarize(reports: Sequence[ChunkReport]) -> list[str]:
-    """One summary line per area: chunks by status and total rows."""
-    lines = []
-    for area in dict.fromkeys(r.chunk.area for r in reports):
-        mine = [r for r in reports if r.chunk.area == area]
-        counts = {s: sum(r.status == s for r in mine) for s in ("ok", "empty", "failed")}
-        lines.append(
-            f"{area:8s} chunks={len(mine)} ok={counts['ok']} empty={counts['empty']} failed={counts['failed']} "
-            f"rows={sum(r.rows for r in mine)}"
-        )
-    return lines
-
-
 # --- command line ---------------------------------------------------------------------------------
-
-
-def parse_bound(value: str) -> datetime:
-    """Accept 'YYYY-MM-DD' (UTC midnight) or the strict ISO form '2020-09-30T22:00:00Z'."""
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
-    return parse_utc(value)
 
 
 def main(argv: list[str] | None = None) -> int:
