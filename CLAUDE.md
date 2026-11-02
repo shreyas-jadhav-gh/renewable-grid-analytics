@@ -60,11 +60,15 @@ Sources:
 Integration rules:
 - Prices: where OPSD and the API overlap, the API wins; the overlap is a consistency check (DK_1 Sep 2020: 719/719 matched).
 - Load, generation and forecasts: the API is the primary source for the whole range from 2015; OPSD is only a
-  validation source (and GB's only source). Raw stays as published; nothing is spliced or scaled. Measured over Sep 2020
-  (719 matched hours, German series, API `DE` vs OPSD): load +2.1% on average (mean abs difference 1,196 MW, not explained
-  yet), wind -0.7% and solar +0.9% (both within 1%). Luxembourg (`DE_LU` vs `DE`) adds about 1.0% to load; Austria
-  (`DE_AT_LU` vs `DE`, one day in 2016) adds about 13% to load. This is a documented difference between the two
-  sources (OPSD validates the API); our German series is API-only, so it has no OPSD-to-API step and nothing is corrected.
+  validation source (and GB's only source). Raw stays as published; nothing is spliced or scaled. Pilot comparison with OPSD (September 2020 and
+  June 2016, all four zones, hourly; ratios are API mean / OPSD mean): DK_1 and NO_2 match exactly (0 MW difference) in both windows, and IT_NORD matches exactly in June 2016. IT_NORD in
+  September 2020 differs: load -0.9% (mean abs 208 MW, max 416 MW), solar +0.7% (max 612 MW), wind at most 6 MW.
+  Germany (API `DE`) differs in both windows: load +2.05% (Sep 2020) and +2.30% (Jun 2016), mean abs about 1.2 GW;
+  wind -0.3% and +1.9%; solar -0.2% and -0.1% (mean abs 43 and 108 MW, max 312 and 1,108 MW); the cause is not found.
+  Luxembourg (`DE_LU` vs `DE`, Sep 2020) adds about 1.0% to load; Austria (`DE_AT_LU` vs `DE`, one day in 2016) adds
+  about 13% to load. These are documented differences between the two sources (OPSD validates the API); our German
+  series is API-only, so it has no OPSD-to-API step and nothing is corrected. Source gap: ENTSO-E published no
+  IT_NORD solar forecast for the local days 21, 26 and 29 Sep 2020 (72 hours); it stays empty.
 - Resolution varies by zone and day; it is not one date. Day-ahead prices are 15-minute from
   2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (with some days published hourly again), and from
   2025-09-30 22:00 UTC in DE_LU and DK_1. Code must use `resolution_minutes` per row, never a date. Before
