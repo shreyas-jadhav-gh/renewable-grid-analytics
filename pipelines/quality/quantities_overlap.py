@@ -1,6 +1,6 @@
 """Checks on raw.entsoe_quantities: API vs OPSD overlap, gaps, and a token scan of the raw files.
 
-Command line:  python -m pipelines.quality.quantities_overlap --window 2020-09-01 2020-10-01 [--window ...] [--no-token-scan]
+Command line:  python -m pipelines.quality.quantities_overlap [--window START END ...] [--monthly-gaps START END] [--no-window-gaps] [--no-token-scan]
 
 Read-only: it reads raw.entsoe_quantities, raw.opsd_hourly and data/raw/entsoe, and changes nothing. The
 API's 15-minute values are averaged to hourly HERE, for the comparison only; the raw table stays native.
@@ -194,6 +194,63 @@ def gap_report(rows: pd.DataFrame, start: datetime, end: datetime) -> list[GapRo
     return out
 
 
+@dataclass(frozen=True)
+class Coverage:
+    """Whole-range coverage of one series: where it starts, how many timestamps are missing, and in which months."""
+
+    zone: str
+    measure: str
+    psr_type: str
+    resolutions: str  # e.g. '60' or '60/15' when the series changes resolution
+    first: pd.Timestamp
+    last: pd.Timestamp
+    present: int
+    missing: int
+    holes: int
+    longest_gap_hours: float
+    gap_months: dict[str, int]  # 'YYYY-MM' -> missing timestamps in that month
+
+    def line(self, max_months: int = 10) -> str:
+        worst = sorted(self.gap_months.items(), key=lambda kv: (-kv[1], kv[0]))[:max_months]
+        more = len(self.gap_months) - len(worst)
+        months = ", ".join(f"{m}:{n}" for m, n in sorted(worst)) + (f" (+{more} more months)" if more > 0 else "")
+        flag = f"  gap months: {months}" if self.gap_months else ""
+        return (
+            f"{self.zone:8s} {self.measure:24s} {self.psr_type:3s} res={self.resolutions:5s} {self.first:%Y-%m-%d}..{self.last:%Y-%m-%d} "
+            f"present={self.present:7d} missing={self.missing:5d} holes={self.holes:3d} longest={self.longest_gap_hours:7.2f}h{flag}"
+        )
+
+
+def series_coverage(rows: pd.DataFrame, end: datetime) -> list[Coverage]:
+    """Per series (zone, measure, psr_type): holes between consecutive timestamps, from the series' first row to `end`.
+
+    Why holes and not 'expected per month': some series change resolution (IT_NORD and NO_2 generation go
+    from hourly to 15-minute), so each row's own step says how far the next timestamp should be. A series
+    that starts late is not blamed for the months before its first row. Missing timestamps are attributed
+    to the months they fall in. Nothing is filled.
+    """
+    out = []
+    for (zone, measure, psr), part in rows.groupby(["zone_id", "measure", "psr_type"], sort=True):
+        part = part.drop_duplicates("utc_timestamp").sort_values("utc_timestamp")
+        stamps = part["utc_timestamp"].reset_index(drop=True)
+        steps = pd.to_timedelta(part["resolution_minutes"].to_numpy(), unit="min")
+        gap_months: dict[str, int] = {}
+        holes, missing, longest = 0, 0, 0
+        nxt = list(stamps.iloc[1:]) + [pd.Timestamp(end)]
+        for i, (a, b, step) in enumerate(zip(stamps, nxt, steps)):
+            n = (b - a) // step - 1 if i < len(stamps) - 1 else max((b - a) // step - 1, 0)
+            if n > 0:
+                holes += 1
+                missing += n
+                longest = max(longest, n * step.total_seconds() / 3600)
+                for stamp in pd.date_range(a + step, periods=n, freq=step):
+                    key = f"{stamp:%Y-%m}"
+                    gap_months[key] = gap_months.get(key, 0) + 1
+        res = "/".join(str(r) for r in sorted(part["resolution_minutes"].unique(), reverse=True))
+        out.append(Coverage(zone, measure, psr, res, stamps.iloc[0], stamps.iloc[-1], len(stamps), missing, holes, longest, gap_months))
+    return out
+
+
 def missing_series(rows: pd.DataFrame, cfg: ZonesConfig, start: datetime, end: datetime) -> list[str]:
     """Series we would expect from zones.yaml that have no rows at all in the window (e.g. IT_NORD offshore wind)."""
     window = rows[(rows["utc_timestamp"] >= pd.Timestamp(start)) & (rows["utc_timestamp"] < pd.Timestamp(end))]
@@ -235,8 +292,8 @@ def scan_for_token(root: Path, token: str) -> tuple[int, int, int]:
 # --- command line ---------------------------------------------------------------------------------
 
 
-def load_frames(conn: Connection, start: datetime, end: datetime) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Read the API rows and the OPSD rows of the window (read-only)."""
+def load_frames(conn: Connection, start: datetime, end: datetime, with_opsd: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read the API rows and (unless `with_opsd` is False) the OPSD rows of the window (read-only)."""
     quantities = pd.read_sql(
         text(
             "SELECT zone_id, area, measure, psr_type, utc_timestamp, resolution_minutes, value FROM raw.entsoe_quantities "
@@ -245,14 +302,16 @@ def load_frames(conn: Connection, start: datetime, end: datetime) -> tuple[pd.Da
         conn,
         params={"a": start, "b": end},
     )
-    opsd = pd.read_sql(
-        text(
-            "SELECT zone_id, measure, utc_timestamp, value FROM raw.opsd_hourly "
-            "WHERE measure <> 'price_day_ahead' AND utc_timestamp >= :a AND utc_timestamp < :b"
-        ),
-        conn,
-        params={"a": start, "b": end},
-    )
+    opsd = pd.DataFrame({"zone_id": [], "measure": [], "utc_timestamp": [], "value": []})
+    if with_opsd:
+        opsd = pd.read_sql(
+            text(
+                "SELECT zone_id, measure, utc_timestamp, value FROM raw.opsd_hourly "
+                "WHERE measure <> 'price_day_ahead' AND utc_timestamp >= :a AND utc_timestamp < :b"
+            ),
+            conn,
+            params={"a": start, "b": end},
+        )
     for frame in (quantities, opsd):
         frame["utc_timestamp"] = pd.to_datetime(frame["utc_timestamp"], utc=True)
     return quantities, opsd
@@ -261,9 +320,13 @@ def load_frames(conn: Connection, start: datetime, end: datetime) -> tuple[pd.Da
 def main(argv: list[str] | None = None) -> int:
     """Print the overlap comparison, the gap check and the token scan; return 0 (it reports, it does not judge)."""
     parser = argparse.ArgumentParser(description="Verify raw.entsoe_quantities against OPSD, check gaps, scan raw files for the token.")
-    parser.add_argument("--window", nargs=2, action="append", type=parse_bound, metavar=("START", "END"), required=True)
+    parser.add_argument("--window", nargs=2, action="append", type=parse_bound, metavar=("START", "END"), default=[])
+    parser.add_argument("--no-window-gaps", action="store_true", help="skip the per-window gap lines (use --monthly-gaps instead)")
+    parser.add_argument("--monthly-gaps", nargs=2, type=parse_bound, metavar=("START", "END"), help="whole-range coverage per series, gaps by month")
     parser.add_argument("--no-token-scan", action="store_true")
     args = parser.parse_args(argv)
+    if not args.window and not args.monthly_gaps and args.no_token_scan:
+        parser.error("nothing to do: give --window and/or --monthly-gaps, or leave the token scan on")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     cfg = load_zones()
@@ -277,11 +340,19 @@ def main(argv: list[str] | None = None) -> int:
                     if zone.api:
                         for result in zone_comparisons(zone, quantities, opsd):
                             logger.info("%s", result.line())
-                logger.info("--- gap check, every series with rows in the window ---")
-                for row in gap_report(quantities, start, end):
+                if not args.no_window_gaps:
+                    logger.info("--- gap check, every series with rows in the window ---")
+                    for row in gap_report(quantities, start, end):
+                        logger.info("%s", row.line())
+                    absent = missing_series(quantities, cfg, start, end)
+                    logger.info("--- series with no rows in the window: %s", absent or "none")
+            if args.monthly_gaps:
+                start, end = args.monthly_gaps
+                quantities, _ = load_frames(conn, start, end, with_opsd=False)
+                logger.info("\n=== coverage %s .. %s : holes between consecutive timestamps, gaps by month ===", f"{start:%Y-%m-%d}", f"{end:%Y-%m-%d}")
+                for row in series_coverage(quantities, end):
                     logger.info("%s", row.line())
-                absent = missing_series(quantities, cfg, start, end)
-                logger.info("--- series with no rows in the window: %s", absent or "none")
+                logger.info("--- series with no rows in the range: %s", missing_series(quantities, cfg, start, end) or "none")
     finally:
         engine.dispose()
 
