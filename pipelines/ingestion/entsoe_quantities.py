@@ -221,6 +221,8 @@ class QuantityChunk(BaseChunk):
     measure: str = ""
     psr_type: str | None = None  # the type requested (generation_actual); None = not filtered
     allowed_psr: tuple[str, ...] = ()  # types the answer may hold (from zones.yaml `psr_types`); empty for load
+    # [start, end) ranges where a non-zero consumption series is dropped, not refused (zones.yaml `consumption_exceptions`)
+    consumption_windows: tuple[tuple[datetime, datetime], ...] = ()
 
     @property
     def month(self) -> str:  # the label used in log lines: range, measure and type
@@ -269,8 +271,9 @@ def plan_quantity_chunks(
                     continue
                 allowed = () if kind.measure in LOAD_MEASURES else zone.psr_types
                 for psr in psr_options:
+                    excepted = tuple((x.start, x.end) for x in zone.consumption_exceptions if (x.measure, x.psr_type) == (kind.measure, psr))
                     for a, b in split_periods(lo, hi, months):
-                        chunks.append(QuantityChunk(zone.id, window.area, a, b, kind.measure, psr, allowed))
+                        chunks.append(QuantityChunk(zone.id, window.area, a, b, kind.measure, psr, allowed, excepted))
     return chunks, skipped
 
 
@@ -294,26 +297,65 @@ def raw_path(chunk: QuantityChunk, fetched_at: datetime, raw_dir: Path = RAW_DIR
 # --- guards ---------------------------------------------------------------------------------------
 
 
+def _inside_exception(chunk: QuantityChunk) -> bool:
+    """True if the whole chunk lies inside one configured exception range (a chunk that sticks out is not excepted)."""
+    return any(lo <= chunk.start and chunk.end <= hi for lo, hi in chunk.consumption_windows)
+
+
+def _log_excepted_consumption(chunk: QuantityChunk, parsed: ParseResult, out_keys: list[str]) -> None:
+    """Log what an excepted chunk drops: hours, energy, first/last time, and overlap with the generation series.
+
+    Why: the exception is justified by "the consumption series only fills hours where the generation series
+    is empty". Logging the overlap lets a person see at once if a later answer breaks that pattern.
+    """
+    rows = parsed.rows
+    inside = (rows["utc_timestamp"] >= pd.Timestamp(chunk.start)) & (rows["utc_timestamp"] < pd.Timestamp(chunk.end))
+    out = rows[inside & rows["series_key"].isin(out_keys)]
+    generated = rows[inside & (rows["direction"] == "in")]
+    if out.empty:
+        logger.info("%s %s: exception range, consumption series dropped but it has no values inside the chunk", chunk.area, chunk.month)
+        return
+    energy = float((out["value"] * out["resolution_minutes"] / 60).sum())
+    out_hours = out["utc_timestamp"].dt.floor("h").unique()
+    overlap = int(pd.Index(out_hours).isin(generated["utc_timestamp"].dt.floor("h").unique()).sum())
+    level = logging.WARNING if overlap else logging.INFO
+    logger.log(
+        level,
+        "%s %s: exception range, dropped consumption series: %d hours, %.0f MWh, first %s, last %s; %d of those hours also have a generation value",
+        chunk.area, chunk.month, len(out_hours), energy, out["utc_timestamp"].min().strftime("%Y-%m-%dT%H:%MZ"),
+        out["utc_timestamp"].max().strftime("%Y-%m-%dT%H:%MZ"), overlap,
+    )
+
+
 def drop_zero_consumption(chunk: QuantityChunk, parsed: ParseResult) -> tuple[pd.DataFrame, list[str]]:
-    """Drop all-zero consumption (outBiddingZone) series from an actual-generation answer; return (rows, dropped keys).
+    """Drop consumption (outBiddingZone) series from an actual-generation answer; return (rows, dropped keys).
 
     Why only when every value is 0: a generation document can carry a 1-point consumption series that
     ENTSO-E repeats as zero for the whole period (seen for DE_AT_LU solar). A consumption series with
     real values is a different quantity (e.g. pumped storage), so it fails the chunk with
     ConsumptionSeriesError and nothing is written. Each dropped series is logged.
+
+    The one exception: a chunk that lies fully inside a zones.yaml `consumption_exceptions` range drops
+    the consumption series even with values, and logs its energy (warning if there was none to drop).
     """
     if chunk.measure != "generation_actual":
         return parsed.rows, []
+    excepted = _inside_exception(chunk)
     dropped: list[str] = []
     for series in parsed.series:
         if series.direction != "out":
             continue
-        if not series.all_zero:
+        if not series.all_zero and not excepted:
             raise ConsumptionSeriesError(
                 f"{chunk.area} {chunk.month}: consumption series {series.key!r} has non-zero values; nothing loaded"
             )
-        logger.info("%s %s: dropped all-zero consumption series %s (%d values)", chunk.area, chunk.month, series.key, series.n_values)
+        logger.info("%s %s: dropped %sconsumption series %s (%d values)", chunk.area, chunk.month, "" if excepted else "all-zero ", series.key, series.n_values)
         dropped.append(series.key)
+    if excepted:
+        if dropped:
+            _log_excepted_consumption(chunk, parsed, dropped)
+        else:
+            logger.warning("%s %s: exception range, but the answer has no consumption series to drop", chunk.area, chunk.month)
     return parsed.rows[~parsed.rows["series_key"].isin(dropped)], dropped
 
 
@@ -414,7 +456,7 @@ def load_chunk(
         zero = sorted({s.psr_type for s in parsed.series if s.all_zero and s.key not in dropped})
         notes = []
         if dropped:
-            notes.append(f"dropped {len(dropped)} all-zero consumption series")
+            notes.append(f"dropped {len(dropped)} {'' if _inside_exception(chunk) else 'all-zero '}consumption series")
         if zero:
             notes.append(f"all-zero series kept: {','.join(zero)}")
         note = f"({'; '.join(notes)})" if notes else ""

@@ -135,6 +135,39 @@ def _parse_psr_types(zone_id: str, value: Any) -> tuple[str, ...]:
     return tuple(value)
 
 
+EXCEPTION_MEASURES = ("generation_actual",)  # the only measure whose consumption-series guard can be excepted
+_EXCEPTION_KEYS = {"measure", "psr_type", "start", "end"}
+
+
+def _parse_consumption_exceptions(zone_id: str, value: Any, psr_types: tuple[str, ...]) -> tuple[ConsumptionException, ...]:
+    """Read the optional per-zone `consumption_exceptions` list (see ConsumptionException).
+
+    Why strict: an exception switches off a safety guard, so a typo must fail loudly instead of
+    widening it. Only known keys, a known measure, a production type the zone requests, a real
+    range (start < end) and no two overlapping ranges for the same series are accepted.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"Zone {zone_id}: consumption_exceptions must be a non-empty list, got {value!r}")
+    found: list[ConsumptionException] = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != _EXCEPTION_KEYS:
+            raise ValueError(f"Zone {zone_id}: each consumption_exceptions entry needs exactly the keys {sorted(_EXCEPTION_KEYS)}, got {item!r}")
+        if item["measure"] not in EXCEPTION_MEASURES:
+            raise ValueError(f"Zone {zone_id}: consumption_exceptions measure must be one of {list(EXCEPTION_MEASURES)}, got {item['measure']!r}")
+        if item["psr_type"] not in psr_types:
+            raise ValueError(f"Zone {zone_id}: consumption_exceptions psr_type {item['psr_type']!r} is not in the zone's psr_types {list(psr_types)}")
+        entry = ConsumptionException(item["measure"], item["psr_type"], parse_utc(item["start"]), parse_utc(item["end"]))
+        if entry.start >= entry.end:
+            raise ValueError(f"Zone {zone_id}: consumption_exceptions start must be before end, got {item['start']} .. {item['end']}")
+        for other in found:
+            if (other.measure, other.psr_type) == (entry.measure, entry.psr_type) and entry.start < other.end and other.start < entry.end:
+                raise ValueError(f"Zone {zone_id}: consumption_exceptions overlap for {entry.measure}/{entry.psr_type}")
+        found.append(entry)
+    return tuple(found)
+
+
 def _parse_windows(zone_id: str, items: list[dict[str, Any]], key: str, allow_sequence: bool) -> tuple[AreaWindow, ...]:
     """Parse a list of area windows; `quantities_areas` may not carry auction-sequence settings."""
     windows = []
@@ -168,6 +201,22 @@ class AreaWindow:
 
 
 @dataclass(frozen=True)
+class ConsumptionException:
+    """A known range where an actual-generation answer may carry a non-zero consumption (out) series.
+
+    Why: ENTSO-E sometimes publishes an outBiddingZone series next to the generation series (IT_NORD
+    wind onshore 2017-07..2018-12: it only fills hours where the generation series has no value, and
+    the generation series alone matches OPSD). The loader normally refuses such an answer; inside
+    [start, end) it loads the generation series, drops the consumption series and logs its energy.
+    """
+
+    measure: str
+    psr_type: str
+    start: datetime
+    end: datetime
+
+
+@dataclass(frozen=True)
 class Zone:
     """One bidding zone: its OPSD columns per measure, ENTSO-E areas and overall date range."""
 
@@ -180,6 +229,7 @@ class Zone:
     api: bool = True  # False = never load this zone from the ENTSO-E API (see zones.yaml)
     psr_types: tuple[str, ...] = ()  # production types requested for actual generation
     quantities_areas: tuple[AreaWindow, ...] = ()  # areas for load/generation/forecasts; empty = use entsoe_areas
+    consumption_exceptions: tuple[ConsumptionException, ...] = ()  # narrow ranges where the consumption guard is relaxed
 
     @property
     def quantity_windows(self) -> tuple[AreaWindow, ...]:
@@ -243,6 +293,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
             api=_parse_api_flag(z["id"], z.get("api")),
             psr_types=_parse_psr_types(z["id"], z.get("psr_types")),
             quantities_areas=_parse_windows(z["id"], z.get("quantities_areas") or [], "quantities_areas", allow_sequence=False),
+            consumption_exceptions=_parse_consumption_exceptions(z["id"], z.get("consumption_exceptions"), _parse_psr_types(z["id"], z.get("psr_types"))),
         )
         for z in raw["zones"]
     )

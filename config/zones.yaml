@@ -19,6 +19,9 @@
 # - `quantities_areas` (optional per zone, same shape as `entsoe_areas` but without `sequence`): the
 #   ENTSO-E area used for load, generation and day-ahead forecasts. If absent, `entsoe_areas` is used.
 #   Prices always use `entsoe_areas`.
+# - `consumption_exceptions` (optional per zone): list of {measure, psr_type, start, end}. Inside that half-open
+#   range a non-zero consumption series in an actual-generation answer is dropped (and logged) instead of failing
+#   the chunk. Only IT_NORD wind onshore 2017-07..2018-12 uses it; the guard is unchanged everywhere else.
 
 global:
   # Start of the last complete OPSD hour: OPSD is complete for hours whose start is <= this value.
@@ -106,6 +109,16 @@ zones:
       wind_generation: IT_NORD_wind_onshore_generation_actual
       solar_generation: IT_NORD_solar_generation_actual
     psr_types: [B16, B18, B19]
+    # Narrow exception to the consumption-series guard (see ConsumptionException in pipelines/common/config.py).
+    # For these half-years ENTSO-E publishes a small outBiddingZone (consumption) wind-onshore series (29 hours,
+    # 262 MWh, 0.5% of generation energy). It never shares an hour with the generation series: it only
+    # sits in hours where that series is empty, and the generation series alone matches OPSD. The loader
+    # loads the generation series, drops the consumption series and logs its energy. Those hours stay empty.
+    consumption_exceptions:
+      - measure: generation_actual
+        psr_type: B19
+        start: "2017-07-01T00:00:00Z"
+        end: "2019-01-01T00:00:00Z"
     entsoe_areas:
       - area: IT_NORD
         start: "2015-01-01T00:00:00Z"

@@ -207,3 +207,105 @@ def test_zero_consumption_rule_applies_only_to_actual_generation() -> None:
     result = parsed("real_DK_1_load_actual_2020-09-15.xml")  # a direction-out series, but on a load measure
     rows, dropped = drop_zero_consumption(DK("load_actual"), result)
     assert dropped == [] and len(rows) == 24
+
+
+# ---------- consumption exception (IT_NORD wind onshore 2017-07..2018-12) ----------
+
+EXC = (utc(2017, 7, 1), utc(2019, 1, 1))
+
+
+def test_only_it_nord_b19_generation_chunks_carry_the_exception_range() -> None:
+    chunks, _ = plan()
+    carrying = [c for c in chunks if c.consumption_windows]
+    assert {(c.zone_id, c.measure, c.psr_type) for c in carrying} == {("IT_NORD", "generation_actual", "B19")}
+    assert len(carrying) == 24 and all(c.consumption_windows == (EXC,) for c in carrying)  # every B19 chunk is tagged; only 3 lie inside
+
+
+def _it_b19(start: datetime, end: datetime) -> QuantityChunk:
+    return QuantityChunk("IT_NORD", "IT_NORD", start, end, "generation_actual", "B19", ALL, (EXC,))
+
+
+def non_zero_out_answer():
+    xml = (FIXTURES / "real_DE_AT_LU_gen_actual_B16_2016-06-15.xml").read_bytes()
+    return parse_quantity_document(xml.replace(b"<quantity>0</quantity>", b"<quantity>12.5</quantity>"))
+
+
+def test_chunk_inside_the_range_drops_a_non_zero_consumption_series_and_logs_its_energy(caplog: pytest.LogCaptureFixture) -> None:
+    result = non_zero_out_answer()
+    c = QuantityChunk("DE", "DE_AT_LU", utc(2016, 6, 14), utc(2016, 6, 16), "generation_actual", "B16", ALL, ((utc(2016, 1, 1), utc(2017, 1, 1)),))
+    with caplog.at_level("INFO", logger="pipelines.ingestion.entsoe_quantities"):
+        rows, dropped = drop_zero_consumption(c, result)
+    assert len(dropped) == 1 and "|out|" in dropped[0]
+    assert set(rows["direction"]) == {"in"} and len(rows) == 96
+    check_series(c, result, ignore_keys=dropped)
+    # the fixture's consumption series is 96 quarter-hours of 12.5 MW: 24 hours, 96 * 12.5 / 4 = 300 MWh
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "dropped consumption series: 24 hours, 300 MWh" in text
+    # all 24 hours also have a generation value, which breaks the "only in gaps" pattern: that is a WARNING
+    assert any(r.levelname == "WARNING" and "24 of those hours also have a generation value" in r.getMessage() for r in caplog.records)
+
+
+def test_chunk_inside_the_range_without_a_consumption_series_warns(caplog: pytest.LogCaptureFixture) -> None:
+    result = parsed("real_DK_1_gen_actual_B16_2020-09-15.xml")
+    c = QuantityChunk("DK_1", "DK_1", utc(2020, 9, 14), utc(2020, 9, 16), "generation_actual", "B16", ALL, ((utc(2020, 1, 1), utc(2021, 1, 1)),))
+    with caplog.at_level("INFO", logger="pipelines.ingestion.entsoe_quantities"):
+        rows, dropped = drop_zero_consumption(c, result)
+    assert dropped == [] and len(rows) == len(result.rows)
+    assert any(r.levelname == "WARNING" and "no consumption series to drop" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (utc(2017, 1, 1), utc(2017, 7, 1)),  # the half-year just before the range
+        (utc(2019, 1, 1), utc(2019, 7, 1)),  # the half-year just after (end is excluded)
+        (utc(2016, 7, 1), utc(2018, 1, 1)),  # sticks out at the start
+        (utc(2018, 7, 1), utc(2019, 7, 1)),  # sticks out at the end
+    ],
+    ids=["before", "after", "straddles-start", "straddles-end"],
+)
+def test_chunks_outside_or_sticking_out_of_the_range_still_fail(start: datetime, end: datetime) -> None:
+    with pytest.raises(ConsumptionSeriesError, match="non-zero"):
+        drop_zero_consumption(_it_b19(start, end), non_zero_out_answer())
+
+
+def test_the_edges_of_the_range_are_inside() -> None:
+    for start, end in ((utc(2017, 7, 1), utc(2018, 1, 1)), (utc(2018, 7, 1), utc(2019, 1, 1))):
+        _, dropped = drop_zero_consumption(_it_b19(start, end), non_zero_out_answer())
+        assert len(dropped) == 1
+
+
+def test_a_chunk_without_a_range_still_fails_even_inside_the_dates() -> None:
+    other_type = QuantityChunk("IT_NORD", "IT_NORD", utc(2018, 1, 1), utc(2018, 7, 1), "generation_actual", "B16", ALL)  # no window attached
+    with pytest.raises(ConsumptionSeriesError):
+        drop_zero_consumption(other_type, non_zero_out_answer())
+
+
+def test_consumption_only_in_generation_gap_hours_is_logged_at_info_without_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """The investigated IT_NORD pattern: the out series fills hours where the in series has no value."""
+    import pandas as pd
+
+    hours = pd.date_range("2018-03-01", periods=6, freq="h", tz="UTC")
+    rows = pd.DataFrame(
+        {
+            "utc_timestamp": list(hours[:4]) + list(hours[4:]),
+            "resolution_minutes": 60,
+            "psr_type": "B19",
+            "series_key": ["IN"] * 4 + ["OUT"] * 2,
+            "value": [5.0, 6.0, 7.0, 8.0, 3.0, 4.0],
+            "unit": "MAW",
+            "direction": ["in"] * 4 + ["out"] * 2,
+            "domain": "10Y1001A1001A73I",
+        }
+    )
+    series = [
+        eq.SeriesInfo("IN", "A75", "A16", "B19", "in", "10Y1001A1001A73I", "MAW", 4, False),
+        eq.SeriesInfo("OUT", "A75", "A16", "B19", "out", "10Y1001A1001A73I", "MAW", 2, False),
+    ]
+    c = QuantityChunk("IT_NORD", "IT_NORD", utc(2018, 1, 1), utc(2018, 7, 1), "generation_actual", "B19", ALL, (EXC,))
+    with caplog.at_level("INFO", logger="pipelines.ingestion.entsoe_quantities"):
+        kept, dropped = drop_zero_consumption(c, eq.ParseResult(rows=rows, series=series))
+    assert dropped == ["OUT"] and list(kept["series_key"].unique()) == ["IN"]
+    messages = [r for r in caplog.records if "exception range" in r.getMessage()]
+    assert len(messages) == 1 and messages[0].levelname == "INFO"
+    assert "2 hours, 7 MWh" in messages[0].getMessage() and "0 of those hours also have a generation value" in messages[0].getMessage()

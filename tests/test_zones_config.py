@@ -228,3 +228,53 @@ def test_quantities_areas_cannot_carry_price_sequence_settings(tmp_path: Path) -
     )
     with pytest.raises(ValueError, match="quantities_areas"):
         load_zones(f)
+
+
+# ---------- consumption_exceptions ----------
+
+EXCEPTION_BLOCK = """    consumption_exceptions:
+      - measure: generation_actual
+        psr_type: B19
+        start: "2017-07-01T00:00:00Z"
+        end: "2019-01-01T00:00:00Z"
+"""
+
+
+def test_consumption_exception_is_set_only_on_it_nord_wind_onshore() -> None:
+    cfg = load_zones()
+    found = {z.id: z.consumption_exceptions for z in cfg.zones if z.consumption_exceptions}
+    assert list(found) == ["IT_NORD"]
+    (x,) = found["IT_NORD"]
+    assert (x.measure, x.psr_type) == ("generation_actual", "B19")
+    assert x.start == datetime(2017, 7, 1, tzinfo=UTC) and x.end == datetime(2019, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "match"),
+    [
+        ("measure: generation_actual", "measure: load_actual", "measure must be one of"),
+        ("psr_type: B19", "psr_type: B99", "not in the zone's psr_types"),
+        ('start: "2017-07-01T00:00:00Z"', 'start: "2019-01-01T00:00:00Z"', "start must be before end"),
+        ('start: "2017-07-01T00:00:00Z"', "start: 2017-07-01", "quoted ISO string"),
+        ('        end: "2019-01-01T00:00:00Z"\n', '        end: "2019-01-01T00:00:00Z"\n        extra: 1\n', "exactly the keys"),
+        (
+            '        end: "2019-01-01T00:00:00Z"\n',
+            '        end: "2019-01-01T00:00:00Z"\n      - measure: generation_actual\n        psr_type: B19\n'
+            '        start: "2018-06-01T00:00:00Z"\n        end: "2020-01-01T00:00:00Z"\n',
+            "overlap",
+        ),
+    ],
+    ids=["bad-measure", "unknown-type", "start-after-end", "unquoted-date", "extra-key", "overlap"],
+)
+def test_bad_consumption_exceptions_are_rejected(tmp_path: Path, old: str, new: str, match: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with(old, new), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_zones(f)
+
+
+def test_consumption_exceptions_must_be_a_non_empty_list(tmp_path: Path) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with(EXCEPTION_BLOCK, "    consumption_exceptions: []\n"), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-empty list"):
+        load_zones(f)

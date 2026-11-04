@@ -179,6 +179,15 @@ def test_non_zero_consumption_series_fails_the_chunk(conn: Connection, tmp_path:
     assert report.status == "failed" and "ConsumptionSeriesError" in report.message and count(conn) == 0
 
 
+def test_non_zero_consumption_series_inside_an_exception_range_loads_the_generation_only(conn: Connection, tmp_path: Path) -> None:
+    raw = (FIXTURES / "real_DE_AT_LU_gen_actual_B16_2016-06-15.xml").read_bytes().replace(b"<quantity>0</quantity>", b"<quantity>12.5</quantity>")
+    chunk = QuantityChunk("DE", "DE_AT_LU", utc(2016, 6, 15), utc(2016, 6, 16), "generation_actual", "B16", ALL, ((utc(2016, 1, 1), utc(2017, 1, 1)),))
+    report = load_chunk(FakeClient(RawResponse(raw, 200, False)), begin_on(conn), chunk, raw_dir=tmp_path, table=TEMP)
+    assert report.status == "ok" and "dropped 1 consumption series" in report.message
+    assert count(conn) == report.rows > 0
+    assert conn.execute(text(f"SELECT count(*) FROM {TEMP} WHERE series_key LIKE '%|out|%'")).scalar_one() == 0
+
+
 def test_unsafe_table_name_is_refused(conn: Connection, tmp_path: Path) -> None:
     parsed = eq.parse_quantity_document((FIXTURES / "real_DK_1_load_actual_2020-09-15.xml").read_bytes())
     with pytest.raises(ValueError):

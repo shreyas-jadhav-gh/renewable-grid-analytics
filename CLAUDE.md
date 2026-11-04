@@ -69,6 +69,10 @@ Integration rules:
   about 13% to load. These are documented differences between the two sources (OPSD validates the API); our German
   series is API-only, so it has no OPSD-to-API step and nothing is corrected. Source gap: ENTSO-E published no
   IT_NORD solar forecast for the local days 21, 26 and 29 Sep 2020 (72 hours); it stays empty.
+- Consumption-series guard: an actual-generation answer with a non-zero `outBiddingZone` series fails the chunk. One
+  deliberate exception, in `config/zones.yaml` (`consumption_exceptions`): IT_NORD, `generation_actual`, B19, only within
+  [2017-07-01, 2019-01-01) UTC. There the out series (29 hours, 262 MWh, only in hours where the in series is empty) is
+  dropped and logged, the in series alone matches OPSD, and the 29 hours stay empty. Do not remove it or widen it.
 - Resolution varies by zone and day; it is not one date. Day-ahead prices are 15-minute from
   2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (with some days published hourly again), and from
   2025-09-30 22:00 UTC in DE_LU and DK_1. Code must use `resolution_minutes` per row, never a date. Before
