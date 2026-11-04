@@ -165,8 +165,8 @@ class GapRow:
     def line(self) -> str:
         flag = "" if self.missing == 0 else "  <-- gaps"
         return (
-            f"{self.zone:8s} {self.measure:24s} {self.psr_type:3s} res={self.resolution:2d} expected={self.expected:5d} "
-            f"present={self.present:5d} missing={self.missing:4d} longest_gap={self.longest_gap_hours:6.2f}h{flag}"
+            f"{self.zone:8s} {self.measure:24s} {self.psr_type:3s} res={self.resolution:2d} expected_slots={self.expected:5d} "
+            f"present_slots={self.present:5d} missing_slots={self.missing:4d} longest_gap={self.longest_gap_hours:6.2f}h{flag}"
         )
 
 

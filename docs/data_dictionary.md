@@ -126,18 +126,21 @@ The cause of the German differences is not found.
 | IT_NORD 2015-2019 | Load, solar and wind match (ratios 0.9996 to 1.0001; within 1 MW in at least 99.9% of hours; wind max difference 4 MW) |
 | IT_NORD 2020 (Jan-Sep) | Slightly different: load 0.9984, solar 1.0013, wind 0.9980 (within 1 MW in 86.5%, 93.2% and 98.6% of hours) |
 
-**Gaps in the API data** (every series, 2015 to 4 Nov 2026). Counts are hours unless marked slots. The module reports both: `missing_hours` (distinct UTC hours with no row at all), `partial_hours` (hours with some rows but not all slots) and `missing_slots` (timestamps of the series' own resolution, with the split by 60-min and 15-min; a slot is an hour before a series turned 15-minute and a quarter-hour after). The 'longest' value is in hours. The table below was written from the earlier output of this module and has not been regenerated; where a figure there says hours it should be read together with the slot and hour columns of the current output. The missing days of Nov 2026 in every series are only the days not yet published, not holes. All gaps stay empty (no row); nothing is filled.
+**Gaps in the API data**, regenerated on 4 Nov 2026 with `python -m pipelines.quality.quantities_overlap --monthly-gaps 2015-01-01T00:00:00Z 2026-11-01T00:00:00Z --no-token-scan`, i.e. the fixed window [2015-01-01 00:00 UTC, 2026-11-01 00:00 UTC), so the days ENTSO-E had not yet published are not counted. The module reports three counts per series: `missing_hours` (distinct UTC hours with no row at all), `partial_hours` (hours with some rows but not all slots) and `missing_slots` (timestamps of the series' own resolution, split into 60-min and 15-min; a slot is an hour before a series turned 15-minute and a quarter-hour after). In the table, "h" means `missing_hours`; slots and partial hours are named where they differ. All gaps stay empty (no row); nothing is filled.
 
 | Series | Gaps |
 |---|---|
-| DE load, actual generation | Complete |
-| DE forecasts | One missing day each: B18 in Jan 2015; B16 and B19 in Oct 2026 |
-| DK_1 actuals | Small holes in 2025-2026 (and 1 h in Oct 2016). Largest: B16 in Mar 2026, 45 h with no row (214 quarter-hour slots), longest run 11 h |
-| DK_1 forecasts | Holes mainly in 2020-2022 and 2025-2026 |
-| IT_NORD actuals | B19: the 29 hours of the consumption exception above, plus 1 h in Jan 2015. B16: 1 h in Jan 2015. B18: no rows at all |
-| IT_NORD forecasts | B16: 1,971 h missing in 76 holes (before Nov 2026). B19: short holes. B18: no rows at all |
-| NO_2 actuals | B19: 24 h in Aug 2015, 49 h in Oct 2015, 1 h in each Oct 2016-2018. Load: 16 h in Jul 2016. B16: no rows at all. B18: only from 2025-08-25 |
-| NO_2 forecasts | B16 and B19: 1 h in most Octobers (2015-2020, 2022) and 47 h in Nov 2022. Load: 24 h in Nov 2015. B18: 62,946 of 103,776 hours present (2015-01-01 to 2026-11-03), 10 holes |
+| DE load, actual generation, load forecast | Complete |
+| DE generation forecasts | One missing day each (24 h, 96 slots): B18 in Jan 2015; B16 and B19 in Oct 2026 |
+| DK_1 actual generation | B16: 123 h missing plus 90 partial hours (674 slots: 1 hourly, 673 quarter-hour), 80 holes, longest 11 h; the largest month is Mar 2026 with 214 slots (45 h with no row, see the spot-check row in section 6). B18: 9 h plus 25 partial (79 slots). B19: 5 h plus 8 partial (35 slots). Months: 1 h in Oct 2016, then Apr 2025 to Aug 2026 |
+| DK_1 load | Actual: 54 h in 35 holes, longest 5 h, 33 of the slots in Oct 2026. Day-ahead forecast: complete |
+| DK_1 generation forecasts | B16: 408 h in 16 holes (624 slots), B18: 312 h in 10 holes (816 slots), B19: 378 h plus 1 partial in 16 holes (723 slots); longest 48 h in each. Mainly 2020-2022 and 2025-2026 |
+| IT_NORD actual generation | B19: 30 h in 8 holes (the 29 hours of the consumption exception above, plus 1 h in Jan 2015). B16: 1 h in Jan 2015. B18: no rows at all |
+| IT_NORD generation forecasts | B16: 1,971 h in 76 holes (2,043 slots: 1,947 hourly, 96 quarter-hour), longest 48 h, in 31 months. B19: 314 h in 13 holes (386 slots), longest 25 h. B18: no rows at all |
+| IT_NORD load | Actual and forecast: complete |
+| NO_2 actual generation | B19: 76 h (24 h in Aug 2015, 49 h in Oct 2015, 1 h in each Oct 2016-2018). B18: only from 2025-08-25, with 1 h (4 slots) missing in Oct 2026. B16: no rows at all |
+| NO_2 load | Actual: 16 h in Jul 2016, plus 5 partial hours (5 quarter-hour slots in Sep and Oct 2026). Day-ahead forecast: 24 h in Nov 2015 |
+| NO_2 generation forecasts | B16 and B19: 54 h each, 1 h in most Octobers (2015-2020, 2022) and 47 h in Nov 2022. B18: 62,875 of 103,728 hours present (first row 2015-01-01), 9 holes, the longest 15,935 h |
 
 **Backfill.** The 2 Nov 2026 whole-range run (as reported by that run): 576 requests, 82 minutes, about 6.16 M rows. The IT_NORD generation re-run of 4 Nov (9 requests, 62 s) added 13,147 B19 rows; the table now holds 6,171,695 rows.
 
