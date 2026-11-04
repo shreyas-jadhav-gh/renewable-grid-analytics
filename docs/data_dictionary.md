@@ -126,7 +126,7 @@ The cause of the German differences is not found.
 | IT_NORD 2015-2019 | Load, solar and wind match (ratios 0.9996 to 1.0001; within 1 MW in at least 99.9% of hours; wind max difference 4 MW) |
 | IT_NORD 2020 (Jan-Sep) | Slightly different: load 0.9984, solar 1.0013, wind 0.9980 (within 1 MW in 86.5%, 93.2% and 98.6% of hours) |
 
-**Gaps in the API data** (every series, 2015 to 4 Nov 2026). Counts are hours unless marked slots; the module itself counts native-resolution slots (hours before a series turned 15-minute, quarter-hours after). The missing days of Nov 2026 in every series are only the days not yet published, not holes. All gaps stay empty (no row); nothing is filled.
+**Gaps in the API data** (every series, 2015 to 4 Nov 2026). Counts are hours unless marked slots. The module reports both: `missing_hours` (distinct UTC hours with no row at all), `partial_hours` (hours with some rows but not all slots) and `missing_slots` (timestamps of the series' own resolution, with the split by 60-min and 15-min; a slot is an hour before a series turned 15-minute and a quarter-hour after). The 'longest' value is in hours. The table below was written from the earlier output of this module and has not been regenerated; where a figure there says hours it should be read together with the slot and hour columns of the current output. The missing days of Nov 2026 in every series are only the days not yet published, not holes. All gaps stay empty (no row); nothing is filled.
 
 | Series | Gaps |
 |---|---|

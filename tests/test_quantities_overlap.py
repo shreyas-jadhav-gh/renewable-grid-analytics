@@ -170,7 +170,7 @@ def cov(frame: pd.DataFrame, end: str):
 
 def test_a_complete_series_has_no_holes() -> None:
     (c,) = cov(rows(list(range(48)), "2020-09-01T00:00", 60, measure="load_actual", psr="-"), "2020-09-03T00:00")
-    assert (c.present, c.missing, c.holes, c.longest_gap_hours, c.gap_months) == (48, 0, 0, 0.0, {})
+    assert (c.present, c.missing_slots, c.missing_hours, c.partial_hours, c.holes, c.longest_gap_hours, c.gap_months) == (48, 0, 0, 0, 0, 0.0, {})
     assert "gap months" not in c.line()
 
 
@@ -178,32 +178,42 @@ def test_a_hole_is_attributed_to_the_months_it_falls_in() -> None:
     frame = rows(list(range(72)), "2020-09-29T00:00", 60, measure="load_actual", psr="-")  # 29 Sep .. 1 Oct 23:00
     frame = frame.drop(index=range(46, 52))  # missing 30 Sep 22:00 .. 1 Oct 03:00 (6 hours)
     (c,) = cov(frame, "2020-10-02T00:00")
-    assert (c.missing, c.holes, c.longest_gap_hours) == (6, 1, 6.0)
+    assert (c.missing_slots, c.missing_hours, c.partial_hours, c.holes, c.longest_gap_hours) == (6, 6, 0, 1, 6.0)
+    assert c.missing_by_resolution == {60: 6}
     assert c.gap_months == {"2020-09": 2, "2020-10": 4}
     assert "2020-09:2" in c.line() and "2020-10:4" in c.line()
 
 
 def test_a_series_that_stops_early_has_a_tail_hole() -> None:
     (c,) = cov(rows(list(range(10)), "2020-09-01T00:00", 60, measure="load_actual", psr="-"), "2020-09-01T12:00")
-    assert (c.present, c.missing, c.holes, c.longest_gap_hours) == (10, 2, 1, 2.0)
+    assert (c.present, c.missing_slots, c.missing_hours, c.holes, c.longest_gap_hours) == (10, 2, 2, 1, 2.0)
 
 
 def test_a_series_that_starts_late_is_not_blamed_for_the_months_before() -> None:
     (c,) = cov(rows(list(range(24)), "2020-06-15T00:00", 60, measure="load_actual", psr="-"), "2020-06-16T00:00")
-    assert c.missing == 0 and c.first == pd.Timestamp("2020-06-15", tz="UTC")
+    assert c.missing_slots == 0 and c.first == pd.Timestamp("2020-06-15", tz="UTC")
 
 
 def test_a_change_of_resolution_is_not_a_gap() -> None:
     hourly_part = rows([1, 2, 3], "2020-09-01T00:00", 60, measure="generation_actual", psr="B19")  # 00:00, 01:00, 02:00
     quarter_part = rows([4, 5, 6, 7, 8], "2020-09-01T03:00", 15, measure="generation_actual", psr="B19")  # 03:00 .. 04:00
     (c,) = cov(pd.concat([hourly_part, quarter_part], ignore_index=True), "2020-09-01T04:15")
-    assert (c.missing, c.holes, c.resolutions) == (0, 0, "60/15")
+    assert (c.missing_slots, c.missing_hours, c.holes, c.resolutions) == (0, 0, 0, "60/15")
 
 
-def test_a_gap_inside_the_quarter_hour_part_is_counted_in_quarter_hours() -> None:
-    frame = rows(list(range(8)), "2020-09-01T00:00", 15, measure="load_actual", psr="-").drop(index=[3, 4])
+def test_a_gap_inside_the_quarter_hour_part_is_counted_in_slots_and_partial_hours() -> None:
+    frame = rows(list(range(8)), "2020-09-01T00:00", 15, measure="load_actual", psr="-").drop(index=[3, 4])  # 00:45 and 01:00
     (c,) = cov(frame, "2020-09-01T02:00")
-    assert (c.missing, c.holes, c.longest_gap_hours) == (2, 1, 0.5)
+    assert (c.missing_slots, c.missing_by_resolution, c.holes, c.longest_gap_hours) == (2, {15: 2}, 1, 0.5)
+    # each of the two hours (00:00 and 01:00) still has three of its four quarter-hours, so none is wholly missing
+    assert (c.missing_hours, c.partial_hours) == (0, 2)
+    assert "missing_slots=    2 (2 x 15-min)" in c.line()
+
+
+def test_a_whole_missing_hour_of_quarter_hours_counts_once_in_hours_and_four_times_in_slots() -> None:
+    frame = rows(list(range(12)), "2020-09-01T00:00", 15, measure="load_actual", psr="-").drop(index=[4, 5, 6, 7, 8])  # 01:00-01:45 and 02:00
+    (c,) = cov(frame, "2020-09-01T03:00")
+    assert (c.missing_slots, c.missing_hours, c.partial_hours) == (5, 1, 1)  # 01:xx wholly missing, 02:xx partly
 
 
 def test_each_series_is_reported_on_its_own() -> None:

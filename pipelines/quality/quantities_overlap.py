@@ -196,7 +196,12 @@ def gap_report(rows: pd.DataFrame, start: datetime, end: datetime) -> list[GapRo
 
 @dataclass(frozen=True)
 class Coverage:
-    """Whole-range coverage of one series: where it starts, how many timestamps are missing, and in which months."""
+    """Whole-range coverage of one series: where it starts, what is missing (in slots and in hours), and when.
+
+    Why two units: a "slot" is one timestamp of the series' own resolution (an hour at 60 minutes, a quarter-hour
+    at 15), so slot counts from 15-minute series are not hours. `missing_hours` counts distinct UTC hours with no
+    row at all; `partial_hours` counts hours that have some rows but lack at least one slot.
+    """
 
     zone: str
     measure: str
@@ -204,20 +209,25 @@ class Coverage:
     resolutions: str  # e.g. '60' or '60/15' when the series changes resolution
     first: pd.Timestamp
     last: pd.Timestamp
-    present: int
-    missing: int
+    present: int  # slots with a row
+    missing_slots: int  # slots with no row, all resolutions together
+    missing_by_resolution: dict[int, int]  # resolution in minutes -> missing slots of that resolution
+    missing_hours: int  # distinct UTC hours with no row at all
+    partial_hours: int  # distinct UTC hours with some rows but not all slots
     holes: int
     longest_gap_hours: float
-    gap_months: dict[str, int]  # 'YYYY-MM' -> missing timestamps in that month
+    gap_months: dict[str, int]  # 'YYYY-MM' -> missing slots in that month
 
     def line(self, max_months: int = 10) -> str:
         worst = sorted(self.gap_months.items(), key=lambda kv: (-kv[1], kv[0]))[:max_months]
         more = len(self.gap_months) - len(worst)
         months = ", ".join(f"{m}:{n}" for m, n in sorted(worst)) + (f" (+{more} more months)" if more > 0 else "")
-        flag = f"  gap months: {months}" if self.gap_months else ""
+        flag = f"  gap months (slots): {months}" if self.gap_months else ""
+        by_res = ", ".join(f"{n} x {r}-min" for r, n in sorted(self.missing_by_resolution.items(), reverse=True)) or "0"
         return (
             f"{self.zone:8s} {self.measure:24s} {self.psr_type:3s} res={self.resolutions:5s} {self.first:%Y-%m-%d}..{self.last:%Y-%m-%d} "
-            f"present={self.present:7d} missing={self.missing:5d} holes={self.holes:3d} longest={self.longest_gap_hours:7.2f}h{flag}"
+            f"present_slots={self.present:7d} missing_hours={self.missing_hours:5d} partial_hours={self.partial_hours:4d} "
+            f"missing_slots={self.missing_slots:5d} ({by_res}) holes={self.holes:3d} longest={self.longest_gap_hours:7.2f}h{flag}"
         )
 
 
@@ -226,8 +236,8 @@ def series_coverage(rows: pd.DataFrame, end: datetime) -> list[Coverage]:
 
     Why holes and not 'expected per month': some series change resolution (IT_NORD and NO_2 generation go
     from hourly to 15-minute), so each row's own step says how far the next timestamp should be. A series
-    that starts late is not blamed for the months before its first row. Missing timestamps are attributed
-    to the months they fall in. Nothing is filled.
+    that starts late is not blamed for the months before its first row. Missing slots are attributed to the
+    months they fall in, and also counted as distinct UTC hours (wholly missing vs partly missing). Nothing is filled.
     """
     out = []
     for (zone, measure, psr), part in rows.groupby(["zone_id", "measure", "psr_type"], sort=True):
@@ -235,6 +245,8 @@ def series_coverage(rows: pd.DataFrame, end: datetime) -> list[Coverage]:
         stamps = part["utc_timestamp"].reset_index(drop=True)
         steps = pd.to_timedelta(part["resolution_minutes"].to_numpy(), unit="min")
         gap_months: dict[str, int] = {}
+        by_res: dict[int, int] = {}
+        missing_stamps: list[pd.Timestamp] = []
         holes, missing, longest = 0, 0, 0
         nxt = list(stamps.iloc[1:]) + [pd.Timestamp(end)]
         for i, (a, b, step) in enumerate(zip(stamps, nxt, steps)):
@@ -243,11 +255,17 @@ def series_coverage(rows: pd.DataFrame, end: datetime) -> list[Coverage]:
                 holes += 1
                 missing += n
                 longest = max(longest, n * step.total_seconds() / 3600)
+                by_res[int(step.total_seconds() // 60)] = by_res.get(int(step.total_seconds() // 60), 0) + n
                 for stamp in pd.date_range(a + step, periods=n, freq=step):
+                    missing_stamps.append(stamp)
                     key = f"{stamp:%Y-%m}"
                     gap_months[key] = gap_months.get(key, 0) + 1
+        missing_hour_set = {stamp.floor("h") for stamp in missing_stamps}
+        present_hour_set = set(stamps.dt.floor("h"))
+        wholly = len(missing_hour_set - present_hour_set)
+        partial = len(missing_hour_set & present_hour_set)
         res = "/".join(str(r) for r in sorted(part["resolution_minutes"].unique(), reverse=True))
-        out.append(Coverage(zone, measure, psr, res, stamps.iloc[0], stamps.iloc[-1], len(stamps), missing, holes, longest, gap_months))
+        out.append(Coverage(zone, measure, psr, res, stamps.iloc[0], stamps.iloc[-1], len(stamps), missing, by_res, wholly, partial, holes, longest, gap_months))
     return out
 
 
