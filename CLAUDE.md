@@ -69,6 +69,14 @@ Integration rules:
   about 13% to load. These are documented differences between the two sources (OPSD validates the API); our German
   series is API-only, so it has no OPSD-to-API step and nothing is corrected. Source gap: ENTSO-E published no
   IT_NORD solar forecast for the local days 21, 26 and 29 Sep 2020 (72 hours); it stays empty.
+- Whole-range check against OPSD, 2015 to Sep 2020 (`python -m pipelines.quality.quantities_overlap`; tables in
+  `docs/data_dictionary.md` 6.1). German API/OPSD mean ratios for 2015, 2016, 2017, 2018, 2019, 2020 (Jan-Sep):
+  load 1.047 / 1.035 / 1.030 / 1.021 / 1.014 / 1.024; wind 1.028 / 1.020 / 1.007 / 0.998 / 1.002 / 1.000;
+  solar 0.996 / 1.013 / 0.997 / 0.999 / 0.995 / 1.000. DK_1 matches every year; NO_2 wind matches and NO_2 load is
+  within 0.3% (0.9970 in 2015, max 5,881 MW in one hour); IT_NORD matches 2015-2019 and differs slightly in 2020
+  (load 0.9984, solar 1.0013, wind 0.9980). Gaps stay empty: DE load and actual generation are complete (forecasts miss
+  one day each); DK_1, IT_NORD and NO_2 have holes listed in 6.1 (IT_NORD B18 and NO_2 B16 actuals have no rows).
+  The 2 Nov backfill took 576 requests and 82 min and gave about 6.16 M rows.
 - Consumption-series guard: an actual-generation answer with a non-zero `outBiddingZone` series fails the chunk. One
   deliberate exception, in `config/zones.yaml` (`consumption_exceptions`): IT_NORD, `generation_actual`, B19, only within
   [2017-07-01, 2019-01-01) UTC. There the out series (29 hours, 262 MWh, only in hours where the in series is empty) is

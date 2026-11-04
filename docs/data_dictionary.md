@@ -81,7 +81,7 @@ Statistics are over the whole file, 2015 to September 2020.
 | One-hour gap at the zone boundary | `DE_LU_price_day_ahead` is empty at 22:00 UTC on 30 Sep 2018 while the API has a value | Fill from the API |
 | No German day-ahead price for 1 to 4 January 2015 | ENTSO-E day-ahead prices for `DE_AT_LU` start at 2015-01-04 23:00 UTC, so 95 hours (2015-01-01 00:00 to 2015-01-04 22:00 UTC) have no value. The January 2015 request returned data from that point on, so this is a source gap, not a loader gap | Leave empty and flag in the quality report; it is longer than the 2-hour fill limit, so no interpolation |
 | Luxembourg and Austria in German quantities | OPSD `DE_` load, wind and solar exclude Luxembourg. API `DE_LU` includes it (load +1.0% in September 2020, 399 to 720 MW); `DE_AT_LU` includes Austria (load +13%, onshore wind forecast +23% on 2016-06-15). The API area `DE` (Germany only) equals the sum of the four control areas exactly | All German quantities (actual and forecast) are loaded from `DE` for the whole range, set in `config/zones.yaml` (`quantities_areas`); prices keep `DE_AT_LU` / `DE_LU` |
-| German API vs OPSD, pilot windows | Hourly, API `DE` vs OPSD (ratio = API mean / OPSD mean). September 2020 (719 matched hours): load +2.05% (mean abs 1,196 MW, max 4,277 MW), wind -0.3% (63 MW, max 289 MW), solar -0.2% (43 MW, max 312 MW). June 2016 (720 hours load, 699 wind and solar): load +2.30% (1,239 MW, max 5,318 MW), wind +1.9% (109 MW, max 647 MW), solar -0.1% (108 MW, max 1,108 MW). Timing is aligned (mean of the four quarter-hours, no shift; solar correlation 1.0000 in September 2020). The load offset is the same size in 2016 and 2020 | Documented difference between the two sources (OPSD validates the API). Our German series is API-only, so there is no OPSD-to-API step; both are stored as published, nothing is spliced or scaled. Cause not yet found |
+| German API vs OPSD, pilot windows | Hourly, API `DE` vs OPSD (ratio = API mean / OPSD mean). September 2020 (719 matched hours): load +2.05% (mean abs 1,196 MW, max 4,277 MW), wind -0.3% (63 MW, max 289 MW), solar -0.2% (43 MW, max 312 MW). June 2016 (720 hours load, 699 wind and solar): load +2.30% (1,239 MW, max 5,318 MW), wind +1.9% (109 MW, max 647 MW), solar -0.1% (108 MW, max 1,108 MW). Timing is aligned (mean of the four quarter-hours, no shift; solar correlation 1.0000 in September 2020). The load offset is not constant over the years (ratio 1.047 in 2015, 1.014 in 2019, 1.024 in 2020; table in section 6.1) | Documented difference between the two sources (OPSD validates the API). Our German series is API-only, so there is no OPSD-to-API step; both are stored as published, nothing is spliced or scaled. Cause not yet found |
 | IT_NORD API vs OPSD, September 2020 | 719 matched hours: load -0.9% (mean abs 208 MW, max 416 MW), solar +0.7% (mean abs 17.8 MW, max 612 MW), wind at most 6 MW (90.7% of hours within 1 MW). June 2016 is exact. DK_1 and NO_2 are exact (0 MW) in both windows | Documented difference; the API is kept as published |
 | Missing IT_NORD solar forecast days | The raw document for September 2020 has four periods with the local days 21, 26 and 29 Sep absent (72 hours missing in `raw.entsoe_quantities`); the loader reported no gap because the file has no points there | Source gap: leave empty, flag in the quality report; no interpolation (longer than 2 hours) |
 | Generation resolution changes by zone | Actual generation is 15-minute in DE (from 2015), and in IT_NORD and NO_2 in 2026 (96 points on 2026-10-14) but hourly in 2020 | Use `resolution_minutes` per row; raw keeps native resolution |
@@ -95,6 +95,48 @@ Statistics are over the whole file, 2015 to September 2020.
 | API returns local time | ENTSO-E timestamps carry the zone's UTC offset | Convert to UTC immediately after ingestion |
 | Mixed resolution, varying by zone and day | Day-ahead prices are 15-minute from 2024-12-31 23:00 UTC in IT_NORD, from 2025-02-20 23:00 UTC in NO_2 (with some days published hourly again) and from 2025-09-30 22:00 UTC in DE_LU and DK_1. Before 2025-09-30 22:00 UTC the 15-minute values of IT_NORD and NO_2 are hourly prices repeated four times (all four quarter-hours identical in every checked hour) | Use `resolution_minutes` per row, never a date. Keep raw values; average to hourly in the clean layer; record `mtu_minutes`. Load and generation resolution is checked per series at ingestion |
 | API and OPSD prices identical in September 2020 | 719 overlapping hours for DK_1, maximum difference 0.0 | Expected, since OPSD draws much of its data from ENTSO-E; this tests OPSD's processing, not ENTSO-E's accuracy |
+
+### 6.1 Whole-range verification of `raw.entsoe_quantities` (API vs OPSD, gaps)
+
+Output of `python -m pipelines.quality.quantities_overlap` (read-only; run again on 4 Nov 2026 after the IT_NORD B19 reload). Ratio = API mean / OPSD mean over matched hours; API 15-minute values are averaged to hourly for the comparison only. Differences are reported, never corrected.
+
+**Germany (API `DE` vs OPSD national columns), ratio per year**
+
+| Year | Load | Wind | Solar |
+|---|---|---|---|
+| 2015 | 1.047 | 1.028 | 0.996 |
+| 2016 | 1.035 | 1.020 | 1.013 |
+| 2017 | 1.030 | 1.007 | 0.997 |
+| 2018 | 1.021 | 0.998 | 0.999 |
+| 2019 | 1.014 | 1.002 | 0.995 |
+| 2020 (Jan-Sep) | 1.024 | 1.000 | 1.000 |
+
+The cause of the German differences is not found.
+
+**Other zones**
+
+| Zone | Result |
+|---|---|
+| DK_1 | Load, wind and solar match every year (ratios 0.9998 to 1.0000, within 1 MW in 100% of hours to rounding). A few single hours differ more (largest: 1,714 MW, load 2019) |
+| NO_2 wind | Matches every year (within 1 MW in at least 99.9% of hours) |
+| NO_2 load | Within 0.3%: ratio 0.9970 in 2015 (a few large single-hour differences, max 5,881 MW), 0.9998 to 1.0000 in every other year |
+| IT_NORD 2015-2019 | Load, solar and wind match (ratios 0.9996 to 1.0001; within 1 MW in at least 99.9% of hours; wind max difference 4 MW) |
+| IT_NORD 2020 (Jan-Sep) | Slightly different: load 0.9984, solar 1.0013, wind 0.9980 (within 1 MW in 86.5%, 93.2% and 98.6% of hours) |
+
+**Gaps in the API data** (every series, 2015 to 4 Nov 2026). Counts are hours unless marked slots; the module itself counts native-resolution slots (hours before a series turned 15-minute, quarter-hours after). The missing days of Nov 2026 in every series are only the days not yet published, not holes. All gaps stay empty (no row); nothing is filled.
+
+| Series | Gaps |
+|---|---|
+| DE load, actual generation | Complete |
+| DE forecasts | One missing day each: B18 in Jan 2015; B16 and B19 in Oct 2026 |
+| DK_1 actuals | Small holes in 2025-2026 (and 1 h in Oct 2016). Largest: B16 in Mar 2026, 45 h with no row (214 quarter-hour slots), longest run 11 h |
+| DK_1 forecasts | Holes mainly in 2020-2022 and 2025-2026 |
+| IT_NORD actuals | B19: the 29 hours of the consumption exception above, plus 1 h in Jan 2015. B16: 1 h in Jan 2015. B18: no rows at all |
+| IT_NORD forecasts | B16: 1,971 h missing in 76 holes (before Nov 2026). B19: short holes. B18: no rows at all |
+| NO_2 actuals | B19: 24 h in Aug 2015, 49 h in Oct 2015, 1 h in each Oct 2016-2018. Load: 16 h in Jul 2016. B16: no rows at all. B18: only from 2025-08-25 |
+| NO_2 forecasts | B16 and B19: 1 h in most Octobers (2015-2020, 2022) and 47 h in Nov 2022. Load: 24 h in Nov 2015. B18: 62,946 of 103,776 hours present (2015-01-01 to 2026-11-03), 10 holes |
+
+**Backfill.** The 2 Nov 2026 whole-range run (as reported by that run): 576 requests, 82 minutes, about 6.16 M rows. The IT_NORD generation re-run of 4 Nov (9 requests, 62 s) added 13,147 B19 rows; the table now holds 6,171,695 rows.
 
 ## 7. Derived metrics and flags (analytics layer)
 
