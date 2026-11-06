@@ -280,6 +280,37 @@ Written by `python -m pipelines.orchestration.run_incremental` (see `docs/scope.
 
 Run 2 is not strictly "nothing changed" because the source kept publishing: the 13 new rows are quarter-hours that appeared between the two runs, and the 17 values are DE actuals that ENTSO-E revised. Prices and weather were identical. After both runs, 0 of the 414,187 price rows, 6,150,456 quantity rows and 6,207,840 weather rows older than the earliest window start had been touched (loaded_at unchanged). Freshness after both runs: 34 ok, 3 absent, 3 behind. The 3 behind are DK_1 actual generation B16, B18 and B19: the ENTSO-E answer itself ends at 2026-11-04 07:45 UTC, so this is a source lag (about 41 hours behind the threshold on 6 Nov), not a loader gap. A retried read timeout in run 2 (one attempt, 2.9 s backoff) did not affect the result.
 
+### 10.1 Hourly chain: `ops.run_stages` and the new run states (`python -m pipelines.orchestration.run_pipeline`, `sql/011`)
+
+The chain writes to the same `ops.runs` table (with `entry_point = 'run_pipeline'`; rows written by `run_incremental` carry `run_incremental`, older rows are NULL) and to one new table. `ops.run_items` and `ops.freshness` keep the ingestion detail of the same run.
+
+`ops.runs.status` has one more value: `skipped_lock_held` (the chain could not get the run lock within `--lock-wait-minutes`, default 10; `exit_code` 3, `finished_at` = `started_at`, `message` says who held the lock, no stage rows). For chain runs `components` lists the ingestion components (`none` if `--skip-ingestion`).
+
+`ops.run_stages`, one row per run and stage (also for skipped stages), key (`run_id`, `stage`):
+
+| Column | Meaning |
+|---|---|
+| `seq`, `stage` | Order in the chain and name: `ingestion`, `clean`, `quality`, `analytics` |
+| `status` | `running` (set at the start, so a crash leaves evidence), `ok`, `failed`, `skipped`, `abandoned` (still `running` when the next run starts; set by that run) |
+| `exit_code` | The stage's OWN exit code (clean, quality, analytics: 0, 1, 3 or 5; ingestion: 0 or 1). NULL if skipped or if the stage raised |
+| `started_at`, `finished_at`, `runtime_seconds` | UTC times and the stage's runtime. `started_at` is NULL for a skipped stage |
+| `message` | Summary, or the failure reason followed by which tables are still the previous good ones; for a skipped stage the reason (`skipped because clean failed`, `--skip-ingestion`) |
+
+Exit codes of the chain: 0 all stages ok (a series 'behind' only makes the run status `warning`); 1 a stage failed or was refused, or ingestion had failed chunks; 2 usage error; 3 run lock held for the whole wait; 4 `ops` schema missing. Policy: failed ingestion chunks do not stop the chain; a stage that raises or returns non-zero skips every later stage.
+
+**Real runs, 6 Nov 2026** (tree not yet committed, so `git_dirty` is true):
+
+| Stage | Run 10 (14:01 UTC) | Run 11 |
+|---|---|---|
+| ingestion | 427.7 s, 37,858 rows replaced, 11 values revised | 453.9 s, 37,770 rows replaced, 63 values revised |
+| clean | 149.5 s | 98.6 s |
+| quality | 139.5 s | 101.2 s |
+| analytics | 38.2 s | 29.0 s |
+| whole run | 12 min 35 s | 11 min 23 s |
+
+Both runs: all four stages `ok`, run status `warning`, exit 0; freshness 34 ok, 3 absent (known), 3 behind (DK_1 actual generation B16, B18, B19, newest 2026-11-04 07:45 UTC in the source answer, 48.3 h behind at run 10). Row counts of the clean and analytics tables did not change between the two runs. One Spark session served the three Spark stages.
+
+
 ## 11. Clean layer, part A: `clean.zone_hourly`
 
 One row per (`zone_id`, `utc_timestamp`) for every zone including GB_GBN; `utc_timestamp` is `timestamptz`, the start of the hour (UTC). The timeline runs from the zone start (2015-01-01 00:00) to the newest hour any raw series has (GB_GBN to 2020-09-30 22:00). Built by `python -m pipelines.processing.clean_zone_hourly` (Spark; DDL `sql/008`). Quality rules and anomaly flags come in part B; nothing is flagged or removed here. A missing value is NULL (never zero).
@@ -399,7 +430,7 @@ None of the 128 known cases is among the forest's marked anomalies. Conclusion: 
 
 ## 13. Analytics layer (part C): `analytics.zone_hourly`, `zone_daily`, `zone_monthly`, `zone_yearly`
 
-Built by `python -m pipelines.processing.build_analytics` (Spark; DDL `sql/010`; not yet part of the hourly run). A full rebuild each time: Spark writes the four `*_staging` tables, then ONE transaction replaces all four final tables, then `VACUUM (ANALYZE)`. The swap is refused (exit 5, nothing changed) if a staging table is empty, if the hourly rows per zone differ from `clean.zone_hourly`, or if the daily, monthly or yearly `hours_in_timeline` do not add up to those rows. It takes the same lock file as the other runs. Definitions of the derived fields: section 7.
+Built by `python -m pipelines.processing.build_analytics` (Spark; DDL `sql/010`; stage 4 of the hourly chain, section 10.1). A full rebuild each time: Spark writes the four `*_staging` tables, then ONE transaction replaces all four final tables, then `VACUUM (ANALYZE)`. The swap is refused (exit 5, nothing changed) if a staging table is empty, if the hourly rows per zone differ from `clean.zone_hourly`, or if the daily, monthly or yearly `hours_in_timeline` do not add up to those rows. It takes the same lock file as the other runs. Definitions of the derived fields: section 7.
 
 | Table | One row per | Rows (6 Nov 2026) | Main content |
 |---|---|---|---|

@@ -19,9 +19,10 @@ from pipelines.ingestion.entsoe_common import REPO_ROOT
 from pipelines.orchestration import run_log
 from pipelines.orchestration.freshness import FreshnessRow
 from pipelines.orchestration.run_log import ItemResult, LogTables, RunLog
+from tests.ops_temp import TEMP, create_temp_ops_tables
 
 DDL = (REPO_ROOT / "sql" / "007_ops_run_log.sql").read_text(encoding="utf-8")
-T = LogTables("pg_temp.runs_t", "pg_temp.items_t", "pg_temp.fresh_t")
+T = TEMP
 
 
 def utc(*args: int) -> datetime:
@@ -42,8 +43,7 @@ def conn() -> Iterator[Connection]:
     except Exception as exc:
         pytest.skip(f"PostgreSQL not reachable as grid_pipeline ({type(exc).__name__}); DB tests skipped")
     trans = c.begin()
-    swapped = DDL.replace("ops.runs", "pg_temp.runs_t").replace("ops.run_items", "pg_temp.items_t").replace("ops.freshness", "pg_temp.fresh_t")
-    c.exec_driver_sql(swapped)
+    create_temp_ops_tables(c)
     try:
         yield c
     finally:

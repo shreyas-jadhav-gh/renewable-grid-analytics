@@ -28,7 +28,7 @@ from pipelines.common import db
 from pipelines.common.config import ZonesConfig, load_zones
 from pipelines.common.spark import get_spark, jdbc_options
 from pipelines.ingestion.entsoe_common import REPO_ROOT
-from pipelines.orchestration.lock import LockWaitTimeout, RunLock, acquire_waiting
+from pipelines.orchestration.lock import LockWaitTimeout, RunLock, enter_lock
 from pipelines.orchestration.run_incremental import LOCK_PATH
 from pipelines.processing import analytics_rules as a
 from pipelines.processing.clean_zone_hourly import LOCK_WAIT, STAGING_WRITE_OVERRIDES, _bounds, _read, zone_counts
@@ -124,23 +124,26 @@ def write_staging(engine: Engine, name: str, frame) -> None:
 # --- the run ----------------------------------------------------------------------------------------
 
 
-def run_build(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT) -> int:
-    """One full rebuild; returns the exit code. Logs the runtime of every stage."""
+def run_build(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT, held_lock: RunLock | None = None, spark=None) -> int:
+    """One full rebuild; returns the exit code. Logs the runtime of every stage.
+
+    Standalone it takes the run lock and starts and stops its own Spark session. The hourly chain passes `held_lock` (already held:
+    nothing is acquired or released here) and `spark` (a shared session: never stopped here).
+    """
     cfg = load_zones()
     stages: dict[str, float] = {}
     began = time.perf_counter()
-    lock = RunLock(lock_path, cfg.global_.incremental.stale_lock_hours)
     try:
         t = time.perf_counter()
-        acquire_waiting(lock, lock_wait)
+        lock, owned = enter_lock(held_lock, lock_path, cfg.global_.incremental.stale_lock_hours, lock_wait)
         stages["wait for run lock"] = time.perf_counter() - t
     except LockWaitTimeout as exc:
         logger.error("Build not started: %s", exc)
         return EXIT_NO_LOCK
-    engine = db.get_engine()
-    advisory = engine.connect()
-    spark = None
+    engine = advisory = started_here = None
     try:
+        engine = db.get_engine()
+        advisory = engine.connect()
         if not advisory.exec_driver_sql("SELECT pg_try_advisory_lock(%s)", (ADVISORY_KEY,)).scalar_one():
             logger.error("Build not started: another analytics build is using the staging tables")
             return EXIT_NO_LOCK
@@ -153,7 +156,8 @@ def run_build(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT) -> 
                 clean_counts = zone_counts(conn, "clean.zone_hourly")
 
             t = time.perf_counter()
-            spark = get_spark("build-analytics")
+            if spark is None:
+                spark = started_here = get_spark("build-analytics")
             stages["start Spark"] = time.perf_counter() - t
 
             t = time.perf_counter()
@@ -192,18 +196,22 @@ def run_build(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT) -> 
                     conn.exec_driver_sql(f"VACUUM (ANALYZE) analytics.{name}")
             stages["VACUUM ANALYZE"] = time.perf_counter() - t
         finally:
-            if spark is not None:
-                spark.stop()
+            if started_here is not None:
+                started_here.stop()
     except Exception:  # noqa: BLE001 - log the cause, exit non-zero, and still release both locks below
         logger.exception("The analytics build failed")
         return EXIT_FAILED
     finally:
         try:
-            advisory.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (ADVISORY_KEY,))
+            if advisory is not None:
+                advisory.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (ADVISORY_KEY,))
         finally:
-            advisory.close()
-            engine.dispose()
-            lock.release()
+            if advisory is not None:
+                advisory.close()
+            if engine is not None:
+                engine.dispose()
+            if owned:
+                lock.release()
     for name, seconds in stages.items():
         logger.info("   %-30s %7.1f s", name, seconds)
     logger.info("Full rebuild finished in %.1f s", time.perf_counter() - began)

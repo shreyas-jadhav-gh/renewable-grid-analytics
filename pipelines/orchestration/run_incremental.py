@@ -21,6 +21,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from pipelines.ingestion.entsoe_client import EntsoeClient
 from pipelines.ingestion.entsoe_common import REPO_ROOT
 from pipelines.ingestion.openmeteo_client import OpenMeteoClient
 from pipelines.orchestration import freshness
+from pipelines.orchestration.freshness import FreshnessRow
 from pipelines.orchestration.lock import LockHeldError, RunLock
 from pipelines.orchestration.run_log import ItemResult, LogTables, RunLog, git_state, schema_exists
 from pipelines.orchestration.windows import COMPONENTS, Latest, Window, chunks_for, plan_windows, read_latest
@@ -44,6 +46,8 @@ EXIT_OK, EXIT_CHUNK_FAILED, EXIT_LOCK_HELD, EXIT_NO_OPS_SCHEMA = 0, 1, 3, 4
 LOGS_DIR = REPO_ROOT / "logs"
 LOCK_PATH = LOGS_DIR / "run_incremental.lock"
 OPS_DDL = REPO_ROOT / "sql" / "007_ops_run_log.sql"
+OPS_STAGES_DDL = REPO_ROOT / "sql" / "011_ops_run_stages.sql"
+OPS_DDLS = (OPS_DDL, OPS_STAGES_DDL)
 OPS_ADMIN_SQL = "sql/006_ops_schema_admin.sql"
 ADMIN_COMMAND = f"psql -U postgres -d grid_analytics -f {OPS_ADMIN_SQL}"
 LoadFn = Callable[[Any], Any]  # one chunk in, a loader ChunkReport out (never raises for data or API problems)
@@ -142,14 +146,56 @@ def execute(
 # --- the whole run ----------------------------------------------------------------------------------
 
 
-def setup_file_logging(logs_dir: Path, now: datetime) -> Path:
-    """Add a plain-text log file for this run (logs/run_incremental_<UTC time>.log) next to the console output."""
+def setup_file_logging(logs_dir: Path, now: datetime, prefix: str = "run_incremental") -> Path:
+    """Add a plain-text log file for this run (logs/<prefix>_<UTC time>.log) next to the console output."""
     logs_dir.mkdir(parents=True, exist_ok=True)
-    path = logs_dir / f"run_incremental_{now:%Y%m%dT%H%M%SZ}.log"
+    path = logs_dir / f"{prefix}_{now:%Y%m%dT%H%M%SZ}.log"
     handler = logging.FileHandler(path, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.getLogger().addHandler(handler)
     return path
+
+
+@dataclass
+class IngestionOutcome:
+    """What the ingestion part of a run produced: the item results and the freshness report."""
+
+    results: list[ItemResult]
+    report: list[FreshnessRow]
+
+    @property
+    def failed(self) -> list[ItemResult]:
+        return [r for r in self.results if r.status == "failed"]
+
+    @property
+    def behind(self) -> list[FreshnessRow]:
+        return [r for r in self.report if r.status == "behind"]
+
+    @property
+    def message(self) -> str:
+        return (
+            f"{len(self.results)} component/zone groups, {sum(r.rows_written for r in self.results)} rows written, "
+            f"{sum(r.revised_values for r in self.results)} values revised, {len(self.failed)} groups with failed chunks, {len(self.behind)} series behind"
+        )
+
+
+def run_ingestion(
+    cfg: ZonesConfig, now: datetime, components: Sequence[str], zone_ids: Sequence[str], engine: Engine,
+    loaders: Mapping[str, LoadFn], log: RunLog, run_id: int, latest: Latest | None = None, series_latest: freshness.SeriesLatest | None = None,
+) -> IngestionOutcome:
+    """Plan, fetch, and write the run items and the freshness report of run `run_id`; the caller holds the lock and owns the run row.
+
+    A failed chunk is a result, not an error. An unexpected exception (planning, the database, the report) is NOT caught here:
+    the standalone run turns it into exit code 1, and the hourly chain treats it as a failed stage that skips everything after it.
+    """
+    known = latest if latest is not None else read_latest(engine)
+    windows = plan_windows(cfg, known, now, components, zone_ids or None)
+    results = execute(windows, cfg, now, loaders, lambda item: log.add_item(run_id, item))
+    report = freshness.compute_freshness(cfg, now, series_latest if series_latest is not None else freshness.read_series_latest(engine))
+    log.add_freshness(run_id, report)
+    for line in freshness.format_report(report):
+        logger.info("%s", line)
+    return IngestionOutcome(results, report)
 
 
 def run(
@@ -182,35 +228,24 @@ def run(
         return EXIT_LOCK_HELD
     try:
         if apply_ddl:
-            for ddl in (entsoe_prices.DDL_PATH, entsoe_quantities.DDL_PATH, openmeteo_weather.DDL_PATH, OPS_DDL):
+            for ddl in (entsoe_prices.DDL_PATH, entsoe_quantities.DDL_PATH, openmeteo_weather.DDL_PATH, *OPS_DDLS):
                 db.apply_sql_file(ddl, engine)
         log = RunLog(begin, tables)
         log.abandon_unfinished(datetime.now(UTC))
         commit, dirty = git_state(repo_root)
-        run_id = log.start(now, components, zone_ids, args_text, commit, dirty, os.getpid(), log_file, "; ".join(lock.notes) or None)
+        run_id = log.start(now, components, zone_ids, args_text, commit, dirty, os.getpid(), log_file, "; ".join(lock.notes) or None, "run_incremental")
         logger.info("Run %d started: components=%s zones=%s git=%s dirty=%s", run_id, ",".join(components), ",".join(zone_ids) or "all", commit, dirty)
         for note in lock.notes:
             logger.warning("%s", note)
         try:
-            known = latest if latest is not None else read_latest(engine)
-            windows = plan_windows(cfg, known, now, components, zone_ids or None)
-            results = execute(windows, cfg, now, loaders, lambda item: log.add_item(run_id, item))
-            report = freshness.compute_freshness(cfg, now, series_latest if series_latest is not None else freshness.read_series_latest(engine))
-            log.add_freshness(run_id, report)
-            for line in freshness.format_report(report):
-                logger.info("%s", line)
+            outcome = run_ingestion(cfg, now, components, zone_ids, engine, loaders, log, run_id, latest, series_latest)
         except Exception as exc:  # noqa: BLE001 - always close the run row, then report the problem
             logger.exception("Run %d failed unexpectedly", run_id)
             log.finish(run_id, datetime.now(UTC), "failed", EXIT_CHUNK_FAILED, f"unexpected {type(exc).__name__}: {exc}"[:2000])
             return EXIT_CHUNK_FAILED
-        failed = [r for r in results if r.status == "failed"]
-        behind = [r for r in report if r.status == "behind"]
-        status = "failed" if failed else ("warning" if behind else "ok")
-        exit_code = EXIT_CHUNK_FAILED if failed else EXIT_OK
-        message = (
-            f"{len(results)} component/zone groups, {sum(r.rows_written for r in results)} rows written, "
-            f"{sum(r.revised_values for r in results)} values revised, {len(failed)} groups with failed chunks, {len(behind)} series behind"
-        )
+        status = "failed" if outcome.failed else ("warning" if outcome.behind else "ok")
+        exit_code = EXIT_CHUNK_FAILED if outcome.failed else EXIT_OK
+        message = outcome.message
         log.finish(run_id, datetime.now(UTC), status, exit_code, message)
         logger.info("Run %d finished: status=%s exit_code=%d; %s", run_id, status, exit_code, message)
         return exit_code

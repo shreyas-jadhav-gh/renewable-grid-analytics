@@ -34,9 +34,10 @@ class LogTables:
     runs: str = "ops.runs"
     items: str = "ops.run_items"
     freshness: str = "ops.freshness"
+    stages: str = "ops.run_stages"
 
     def __post_init__(self) -> None:
-        for name in (self.runs, self.items, self.freshness):
+        for name in (self.runs, self.items, self.freshness, self.stages):
             if not _NAME.match(name):
                 raise ValueError(f"Refusing unsafe table name {name!r}")
 
@@ -104,6 +105,9 @@ class RunLog:
                 f"UPDATE {self.t.runs} SET status = 'abandoned', message = 'the process ended without finishing the run' "
                 "WHERE status = 'running'"
             )
+            conn.exec_driver_sql(
+                f"UPDATE {self.t.stages} SET status = 'abandoned', message = 'the process ended without finishing the stage' WHERE status = 'running'"
+            )
         count = result.rowcount
         if count:
             logger.warning("Marked %d earlier run(s) as abandoned (they never finished)", count)
@@ -112,14 +116,48 @@ class RunLog:
     def start(
         self, started_at: datetime, components: Sequence[str], zones: Sequence[str], args: str,
         git_commit: str | None, git_dirty: bool | None, pid: int, log_file: str | None, lock_notes: str | None,
+        entry_point: str | None = None,
     ) -> int:
         """Insert the run row with status 'running'; return its run_id."""
         with self._begin() as conn:
             return conn.exec_driver_sql(
-                f"INSERT INTO {self.t.runs} (started_at, components, zones, args, status, git_commit, git_dirty, host, pid, log_file, lock_notes) "
-                "VALUES (%s, %s, %s, %s, 'running', %s, %s, %s, %s, %s, %s) RETURNING run_id",
-                (started_at, ",".join(components), ",".join(zones) or "all", args, git_commit, git_dirty, socket.gethostname(), pid, log_file, lock_notes),
+                f"INSERT INTO {self.t.runs} (started_at, components, zones, args, status, git_commit, git_dirty, host, pid, log_file, lock_notes, entry_point) "
+                "VALUES (%s, %s, %s, %s, 'running', %s, %s, %s, %s, %s, %s, %s) RETURNING run_id",
+                (started_at, ",".join(components), ",".join(zones) or "all", args, git_commit, git_dirty, socket.gethostname(), pid, log_file, lock_notes, entry_point),
             ).scalar_one()
+
+    def record_lock_held(
+        self, at: datetime, components: Sequence[str], zones: Sequence[str], args: str,
+        git_commit: str | None, git_dirty: bool | None, pid: int, log_file: str | None, entry_point: str, message: str,
+    ) -> int:
+        """One finished row, status 'skipped_lock_held' and exit code 3, for a run that never got the lock (no stages): every scheduled hour leaves a trace."""
+        with self._begin() as conn:
+            return conn.exec_driver_sql(
+                f"INSERT INTO {self.t.runs} (started_at, finished_at, components, zones, args, status, exit_code, git_commit, git_dirty, host, pid, log_file, message, entry_point) "
+                "VALUES (%s, %s, %s, %s, %s, 'skipped_lock_held', 3, %s, %s, %s, %s, %s, %s, %s) RETURNING run_id",
+                (at, at, ",".join(components), ",".join(zones) or "all", args, git_commit, git_dirty, socket.gethostname(), pid, log_file, message, entry_point),
+            ).scalar_one()
+
+    def start_stage(self, run_id: int, seq: int, stage: str, started_at: datetime) -> None:
+        """Insert the stage row as 'running' (so a crash leaves evidence)."""
+        with self._begin() as conn:
+            conn.exec_driver_sql(
+                f"INSERT INTO {self.t.stages} (run_id, seq, stage, status, started_at) VALUES (%s, %s, %s, 'running', %s)", (run_id, seq, stage, started_at)
+            )
+
+    def finish_stage(self, run_id: int, stage: str, status: str, exit_code: int | None, finished_at: datetime, runtime_seconds: float, message: str | None) -> None:
+        with self._begin() as conn:
+            conn.exec_driver_sql(
+                f"UPDATE {self.t.stages} SET status = %s, exit_code = %s, finished_at = %s, runtime_seconds = %s, message = %s WHERE run_id = %s AND stage = %s",
+                (status, exit_code, finished_at, runtime_seconds, (message or "")[:2000] or None, run_id, stage),
+            )
+
+    def skip_stage(self, run_id: int, seq: int, stage: str, message: str) -> None:
+        """A stage that did not run: still one row, status 'skipped', so every run shows every stage."""
+        with self._begin() as conn:
+            conn.exec_driver_sql(
+                f"INSERT INTO {self.t.stages} (run_id, seq, stage, status, message) VALUES (%s, %s, %s, 'skipped', %s)", (run_id, seq, stage, message[:2000])
+            )
 
     def add_item(self, run_id: int, item: ItemResult) -> None:
         with self._begin() as conn:

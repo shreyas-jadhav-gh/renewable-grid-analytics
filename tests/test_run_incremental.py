@@ -23,12 +23,13 @@ from pipelines.ingestion.entsoe_common import REPO_ROOT
 from pipelines.orchestration import run_incremental as ri
 from pipelines.orchestration.freshness import SeriesLatest
 from pipelines.orchestration.run_log import LogTables
+from tests.ops_temp import TEMP, create_temp_ops_tables
 from pipelines.orchestration.windows import Latest, plan_windows
 
 CFG = load_zones()
 NOW = datetime(2026, 11, 6, 17, 0, tzinfo=UTC)
 ZONES = ("DK_1", "DE", "IT_NORD", "NO_2")
-T = LogTables("pg_temp.runs_t", "pg_temp.items_t", "pg_temp.fresh_t")
+T = TEMP
 DDL = (REPO_ROOT / "sql" / "007_ops_run_log.sql").read_text(encoding="utf-8")
 
 
@@ -153,7 +154,7 @@ def conn() -> Iterator[Connection]:
     except Exception as exc:
         pytest.skip(f"PostgreSQL not reachable as grid_pipeline ({type(exc).__name__}); DB tests skipped")
     trans = c.begin()
-    c.exec_driver_sql(DDL.replace("ops.runs", "pg_temp.runs_t").replace("ops.run_items", "pg_temp.items_t").replace("ops.freshness", "pg_temp.fresh_t"))
+    create_temp_ops_tables(c)
     try:
         yield c
     finally:

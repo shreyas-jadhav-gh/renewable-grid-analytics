@@ -129,6 +129,11 @@ class RunLock:
             return
         raise RuntimeError(f"Could not take the lock {self.path} after {_ATTEMPTS} attempts")
 
+    @property
+    def held(self) -> bool:
+        """True while this object holds the lock (acquired and not yet released)."""
+        return self._held
+
     def release(self) -> None:
         """Remove the lock if it is ours (never another run's)."""
         if not self._held:
@@ -180,3 +185,23 @@ def acquire_waiting(
                 logger.info("Waiting up to %.0f min for the run that holds the lock (%s)", max_wait.total_seconds() / 60, exc)
                 announced = True
             sleep(min(poll_seconds, remaining))
+
+
+def enter_lock(
+    existing: RunLock | None, path: Path, stale_hours: int, max_wait: timedelta,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[RunLock, bool]:
+    """The lock a stage runs under: (lock, owned).
+
+    Why: the hourly chain takes the run lock ONCE and passes it to every stage. The lock file holds a pid, so this process
+    cannot take it a second time (it would see its own live pid and wait for itself). With `existing` given nothing is
+    acquired, `owned` is False and the stage must not release it. Without one, the stage takes the lock itself, waiting up
+    to `max_wait` (LockWaitTimeout if it stays held), and `owned` is True: release it in a finally.
+    """
+    if existing is not None:
+        if not existing.held:
+            raise RuntimeError("A lock was passed to the stage but it is not held; the chain must acquire it first")
+        return existing, False
+    lock = RunLock(path, stale_hours)
+    acquire_waiting(lock, max_wait, sleep=sleep)
+    return lock, True

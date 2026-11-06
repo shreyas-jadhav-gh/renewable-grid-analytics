@@ -32,7 +32,7 @@ from pipelines.common import db
 from pipelines.common.config import load_zones
 from pipelines.common.spark import get_spark, jdbc_options
 from pipelines.ingestion.entsoe_common import REPO_ROOT
-from pipelines.orchestration.lock import LockWaitTimeout, RunLock, acquire_waiting
+from pipelines.orchestration.lock import LockWaitTimeout, RunLock, enter_lock
 from pipelines.orchestration.run_incremental import LOCK_PATH
 from pipelines.orchestration.run_log import git_state
 from pipelines.processing import quality_rules as rules
@@ -95,27 +95,31 @@ def finish_run(engine: Engine, run_id: int, status: str, exit_code: int, stages:
         )
 
 
-def run_quality(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT) -> int:
-    """One full quality run; returns the exit code."""
+def run_quality(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT, held_lock: RunLock | None = None, spark=None) -> int:
+    """One full quality run; returns the exit code.
+
+    Standalone it takes the run lock and starts and stops its own Spark session (stopped after the rules, to free memory for the
+    Isolation Forest). The hourly chain passes `held_lock` (nothing acquired or released here) and a shared `spark` (never stopped
+    here; the cached clean table is released instead).
+    """
     cfg = load_zones()
     qc, zones = cfg.global_.quality, cfg.zones
     stages: dict[str, float] = {}
     began = time.perf_counter()
     started_at = datetime.now(UTC)
-    lock = RunLock(lock_path, cfg.global_.incremental.stale_lock_hours)
     try:
         t = time.perf_counter()
-        acquire_waiting(lock, lock_wait)
+        lock, owned = enter_lock(held_lock, lock_path, cfg.global_.incremental.stale_lock_hours, lock_wait)
         stages["wait for run lock"] = time.perf_counter() - t
     except LockWaitTimeout as exc:
         logger.error("Quality run not started: %s", exc)
         return EXIT_NO_LOCK
-    engine = db.get_engine()
-    advisory = engine.connect()
-    spark = None
+    engine = advisory = started_here = None
     run_id: int | None = None
     exit_code, message, report_file, versions = EXIT_FAILED, "failed", None, None
     try:
+        engine = db.get_engine()
+        advisory = engine.connect()
         if not advisory.exec_driver_sql("SELECT pg_try_advisory_lock(%s)", (ADVISORY_KEY,)).scalar_one():
             logger.error("Quality run not started: another run is using the staging tables")
             return EXIT_NO_LOCK
@@ -125,7 +129,8 @@ def run_quality(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT) -
             before = fingerprint(engine)
 
             t = time.perf_counter()
-            spark = get_spark("quality-rules")
+            if spark is None:
+                spark = started_here = get_spark("quality-rules")
             clean = read_clean_spark(spark, engine)
             n_clean = clean.count()
             stages["start Spark, read clean table"] = time.perf_counter() - t
@@ -133,8 +138,11 @@ def run_quality(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT) -
             t = time.perf_counter()
             store.write_flags_staging(engine, rules.all_flags(clean, qc, zones, started_at))
             stages["rules + write flag staging"] = time.perf_counter() - t
-            spark.stop()
-            spark = None
+            if started_here is not None:
+                started_here.stop()
+                started_here = spark = None
+            else:
+                clean.unpersist()  # a shared session stays up; only this stage's cached table goes
 
             t = time.perf_counter()
             with engine.begin() as conn:
@@ -192,8 +200,8 @@ def run_quality(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT) -
             logger.error("%s", exc)
             exit_code, message = EXIT_REFUSED, str(exc)
         finally:
-            if spark is not None:
-                spark.stop()
+            if started_here is not None:
+                started_here.stop()
     except Exception as exc:  # noqa: BLE001 - log the cause, exit non-zero, and still release both locks below
         logger.exception("The quality run failed")
         exit_code, message = EXIT_FAILED, f"{type(exc).__name__}: {exc}"[:500]
@@ -201,11 +209,15 @@ def run_quality(lock_path: Path = LOCK_PATH, lock_wait: timedelta = LOCK_WAIT) -
         try:
             if run_id is not None:
                 finish_run(engine, run_id, "ok" if exit_code == EXIT_OK else "failed", exit_code, stages, versions, report_file, message)
-            advisory.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (ADVISORY_KEY,))
+            if advisory is not None:
+                advisory.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (ADVISORY_KEY,))
         finally:
-            advisory.close()
-            engine.dispose()
-            lock.release()
+            if advisory is not None:
+                advisory.close()
+            if engine is not None:
+                engine.dispose()
+            if owned:
+                lock.release()
     for name, seconds in stages.items():
         logger.info("   %-45s %7.1f s", name, seconds)
     logger.info("Quality run finished in %.1f s (exit %d)", time.perf_counter() - began, exit_code)

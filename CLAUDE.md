@@ -176,7 +176,7 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   hour, `timestamptz`, 16 `*_filled` flags; columns and rules in `docs/data_dictionary.md` section 11; DDL `sql/008`; per-zone `clean`
   block with `solar_types`/`wind_types` and `global.clean.max_fill_hours` in `config/zones.yaml`; NO_2 B18 ignored on purpose). Spark reads raw over
   JDBC, writes `clean.zone_hourly_staging` (TRUNCATE, append), then ONE transaction does DELETE + INSERT...SELECT into the final table, then
-  `VACUUM (ANALYZE)` outside it. Full rebuild every time (not wired into the hourly run yet). Locking: it takes the SAME lock file as
+  `VACUUM (ANALYZE)` outside it. Full rebuild every time (stage 2 of the hourly chain `run_pipeline`, see below). Locking: it takes the SAME lock file as
   `run_incremental` (waits up to 15 min, then exit 3 with a clear message; the hourly Task Scheduler run is at :26) plus PG advisory lock
   80000008 for staging. Shrink guard: the swap is refused (exit 5) if any zone would have fewer rows than now, or staging is empty; `--allow-shrink`
   overrides the first only. Hourly rules are in `pipelines/processing/hourly_rules.py`; Spark rule tests: `python -m pytest -m spark` (about 4.5 min).
@@ -189,7 +189,7 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   of the same shape did NOT reproduce it, so the exact trigger is unproven. A diagnostic on the real frame hung again with the default settings. Fix in
   `clean_zone_hourly.py` (`STAGING_WRITE_OVERRIDES`): `batchsize=1000`, `reWriteBatchedInserts=false` for this write only; two full builds
   then ran cleanly. `jdbc_options("write")` keeps the old defaults for narrow tables (the smoke test used them fine); re-test before using them on a wide one.
-- Quality layer, part B: `python -m pipelines.quality.run_quality` (not wired into the hourly run) reads `clean.zone_hourly` and NEVER changes it (row
+- Quality layer, part B: `python -m pipelines.quality.run_quality` (stage 3 of the hourly chain) reads `clean.zone_hourly` and NEVER changes it (row
   count, newest `built_at` and an exact integer checksum are compared before and after). It writes `clean.quality_flags` (long format, one row per zone,
   hour, column, rule; `severity` error = impossible: `negative_generation`, `load_not_positive`, `price_outside_limits`; warning = suspicious:
   `price_placeholder`, `price_zero_run`, `solar_at_night`, `stuck_value`; info = often real: `spike_mad`, `forecast_gap`), `clean.anomaly_scores`
@@ -205,7 +205,7 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   vs persistent faults); the validation rests on few cases. The temporal-feature variants were tried and NOT adopted (they shifted the top anomalies to
   dawn and dusk); numbers in `docs/data_dictionary.md` section 12. Tests: `tests/test_quality_*.py`, `tests/test_anomaly_scores.py`, `tests/test_run_quality.py`
   (rule tests are Spark-marked, about 5 min).
-- Analytics layer, part C: `python -m pipelines.processing.build_analytics` (not wired into the hourly run) reads `clean.zone_hourly`, `clean.quality_flags` and
+- Analytics layer, part C: `python -m pipelines.processing.build_analytics` (stage 4 of the hourly chain) reads `clean.zone_hourly`, `clean.quality_flags` and
   `clean.anomaly_scores` (read only) and builds `analytics.zone_hourly` (465,979 rows), `zone_daily` (19,416), `zone_monthly` (641) and `zone_yearly` (54); DDL `sql/010`, rules
   `pipelines/processing/analytics_rules.py` (Spark, one function per metric), read-only checks `python -m pipelines.quality.analytics_verification`. Same pattern as part A: shared
   lock file, advisory lock 80000010, four `*_staging` tables written with `batchsize=1000` and no rewriting, then ONE transaction replaces all four finals (refused, exit 5, if a
@@ -218,6 +218,30 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   not affected. Verified 6 Nov 2026: DE negative hours 211 (2019), 246 (Jan to 30 Sep 22:00 UTC 2020), 27 (DE_LU start to end of 2018), 576 (2025, equal to `sql/queries/03`; all by UTC
   year), DK_1 539 until 2020-09-30 22:00 UTC; DE negative hours by UTC / local year differ by one hour in 2018, 2022 and 2023, so state the year definition. Full rebuild 37.5 s and
   39.4 s with identical table checksums. Tests: `tests/test_analytics_*.py` (the rule tests are Spark-marked and slow, about 8 min, because every test plans several joins).
+- Hourly chain: `python -m pipelines.orchestration.run_pipeline [--dry-run] [--skip-ingestion] [--components ...] [--zone Z] [--lock-wait-minutes 10]` runs
+  ingestion (the `run_incremental` logic as functions: `run_ingestion`), the clean build, the quality run and the analytics build in ONE process under ONE run lock
+  and ONE shared Spark session (stopped in a finally). The lock is taken once (waits up to 10 min; if still held it writes an `ops.runs` row with status
+  `skipped_lock_held`, exit code 3 and no stages, so every scheduled hour leaves a trace). The three builds take `held_lock=` and `spark=` parameters: given a held
+  lock they do not acquire or release it (the lock file holds a pid, so the same process cannot take it twice), given a session they never stop it; run on their
+  own they behave exactly as before (own lock, own session). At the start, under the lock, housekeeping deletes `spark-*` and `blockmgr-*` directories older than
+  one day, directly under `data/spark_tmp` only (real directories, never links; a failure is a warning). Stage policy: failed ingestion chunks (stage exit 1) still
+  let clean, quality and analytics run; a stage that raises or returns non-zero (1, 3 or 5) makes every later stage `skipped`, and the run exits 1. Every swap is one
+  transaction, so a failed stage leaves the previous good table, with ONE exception that the log says out loud: the quality stage replaces `clean.quality_flags`
+  and `clean.anomaly_scores` in two transactions, so a failure in between leaves new flags next to the previous scores (analytics is skipped; the next good run
+  repairs it). Run log: `ops.runs` (new column `entry_point`: `run_incremental` or `run_pipeline`; `git_commit`, `git_dirty` as before) and the new table
+  `ops.run_stages` (`sql/011`): one row per stage per run, also for skipped stages (`seq`, `stage`, `status` running / ok / failed / skipped / abandoned, the stage's own
+  `exit_code`, `started_at`, `finished_at`, `runtime_seconds`, `message`); ingestion detail stays in `ops.run_items` and `ops.freshness`. It is a new table because
+  `run_items` is keyed by component and zone and has chunk counters. Exit codes of `run_pipeline`: 0 all stages ok (series 'behind' = status `warning`, still 0);
+  1 a stage failed, was refused (its own 3 or 5 stays in its stage row) or ingestion had failed chunks; 2 usage error; 3 the lock was held for the whole wait;
+  4 the `ops` schema is missing. Standalone commands keep their codes (`run_incremental` 0/1/3/4; clean, quality, analytics 0/1/3/5). `--dry-run` reads the database and
+  the lock file and prints the plan (lock state, Spark directories it would delete, the ingestion windows, the stages); it writes, locks and deletes nothing. Real runs
+  6 Nov 2026 (tree not yet committed, `git_dirty` true): run 10 took 12 min 35 s (ingestion 427.7 s, clean 149.5 s, quality 139.5 s, analytics 38.2 s), run 11 took
+  11 min 23 s (453.9 / 98.6 / 101.2 / 29.0 s), both status `warning`, exit 0 (the 3 DK_1 actual-generation series behind at the source, 3 absent, 34 ok). Ingestion is
+  56 and 66 percent of the two runs; the whole chain is longer than the 6 to 9 minutes estimated before the first run. After the plumbing change the standalone
+  `python -m pipelines.processing.build_analytics` still worked (own lock, own Spark session, 46.9 s). Tests: `tests/test_run_pipeline.py` (fake stages, real run log on
+  TEMP tables), `tests/test_stage_lock_reuse.py`, `tests/test_housekeeping.py`. `tests/test_run_incremental.py::test_dry_run_prints_the_windows_and_touches_nothing` asserts that
+  the REAL lock file does not exist, so it fails if the scheduled run happens to hold the lock while the suite runs; run the suite again after the run ends.
+  The Task Scheduler task still runs `run_incremental` hourly at :26 until it is switched to `run_pipeline`; if a chain run overlaps it, one of them waits or exits 3.
 - Database: create a dedicated login role for the pipeline (password in `.env`); do not use `postgres` in pipeline code.
 - Orchestration: Apache Airflow is the target, but it does not run natively on Windows (needs WSL2 or Docker).
   Fallback: a scheduled Python script via Windows Task Scheduler. Do not install Airflow without asking.
