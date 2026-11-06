@@ -168,6 +168,56 @@ def _parse_consumption_exceptions(zone_id: str, value: Any, psr_types: tuple[str
     return tuple(found)
 
 
+_WEATHER_POINT_KEYS = {"point_id", "name", "lat", "lon"}
+_POINT_ID = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def _is_number(value: Any) -> bool:
+    """True for a real int/float (a YAML bool is an int in Python, so it is excluded explicitly)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _parse_weather_points(zone_id: str, value: Any) -> tuple[WeatherPoint, ...]:
+    """Read the optional per-zone `weather_points` list; missing means 'no weather for this zone'.
+
+    Why strict: a swapped lat/lon or a repeated id would load another place's weather under a point's
+    name, and nothing downstream could tell. Only known keys, coordinates in range, ids that are safe
+    to use in file names and unique within the zone are accepted.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"Zone {zone_id}: weather_points must be a non-empty list, got {value!r}")
+    found: list[WeatherPoint] = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != _WEATHER_POINT_KEYS:
+            raise ValueError(f"Zone {zone_id}: each weather_points entry needs exactly the keys {sorted(_WEATHER_POINT_KEYS)}, got {item!r}")
+        if not isinstance(item["point_id"], str) or not _POINT_ID.match(item["point_id"]):
+            raise ValueError(f"Zone {zone_id}: weather point_id must be lowercase letters, digits and _, got {item['point_id']!r}")
+        if not isinstance(item["name"], str) or not item["name"].strip():
+            raise ValueError(f"Zone {zone_id}: weather point {item['point_id']}: name must be a non-empty string")
+        if not _is_number(item["lat"]) or not -90 <= item["lat"] <= 90:
+            raise ValueError(f"Zone {zone_id}: weather point {item['point_id']}: lat must be a number from -90 to 90, got {item['lat']!r}")
+        if not _is_number(item["lon"]) or not -180 <= item["lon"] <= 180:
+            raise ValueError(f"Zone {zone_id}: weather point {item['point_id']}: lon must be a number from -180 to 180, got {item['lon']!r}")
+        if any(p.point_id == item["point_id"] for p in found):
+            raise ValueError(f"Zone {zone_id}: weather point_id {item['point_id']!r} appears twice")
+        found.append(WeatherPoint(item["point_id"], item["name"].strip(), float(item["lat"]), float(item["lon"])))
+    return tuple(found)
+
+
+def _parse_weather_settings(value: Any) -> tuple[str, int]:
+    """Read `global.weather` -> (model, lag_days). Both are required: the model is pinned on purpose."""
+    if not isinstance(value, dict) or set(value) != {"model", "lag_days"}:
+        raise ValueError(f"global.weather needs exactly the keys ['lag_days', 'model'], got {value!r}")
+    model, lag = value["model"], value["lag_days"]
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError(f"global.weather.model must be a non-empty string, got {model!r}")
+    if isinstance(lag, bool) or not isinstance(lag, int) or lag < 0:
+        raise ValueError(f"global.weather.lag_days must be a whole number >= 0, got {lag!r}")
+    return model.strip(), lag
+
+
 def _parse_windows(zone_id: str, items: list[dict[str, Any]], key: str, allow_sequence: bool) -> tuple[AreaWindow, ...]:
     """Parse a list of area windows; `quantities_areas` may not carry auction-sequence settings."""
     windows = []
@@ -217,6 +267,16 @@ class ConsumptionException:
 
 
 @dataclass(frozen=True)
+class WeatherPoint:
+    """A proxy location whose weather stands in for a zone (zone averages are built later, in the clean layer)."""
+
+    point_id: str
+    name: str
+    lat: float
+    lon: float
+
+
+@dataclass(frozen=True)
 class Zone:
     """One bidding zone: its OPSD columns per measure, ENTSO-E areas and overall date range."""
 
@@ -230,6 +290,7 @@ class Zone:
     psr_types: tuple[str, ...] = ()  # production types requested for actual generation
     quantities_areas: tuple[AreaWindow, ...] = ()  # areas for load/generation/forecasts; empty = use entsoe_areas
     consumption_exceptions: tuple[ConsumptionException, ...] = ()  # narrow ranges where the consumption guard is relaxed
+    weather_points: tuple[WeatherPoint, ...] = ()  # proxy locations for Open-Meteo; empty = no weather for this zone
 
     @property
     def quantity_windows(self) -> tuple[AreaWindow, ...]:
@@ -248,6 +309,8 @@ class GlobalConfig:
     overlap_end: datetime
     api_wins_on_overlap: bool
     mtu_15min_from: datetime
+    weather_model: str = "era5"  # the ONE Open-Meteo model for the whole period (no 'best match' mixing)
+    weather_lag_days: int = 6  # default weather end = today - this many days (ERA5 is ~5 days behind)
 
 
 @dataclass(frozen=True)
@@ -272,6 +335,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
         raw = yaml.safe_load(f)
 
     g = raw["global"]
+    weather_model, weather_lag_days = _parse_weather_settings(g.get("weather"))
     global_ = GlobalConfig(
         opsd_last_complete_utc=parse_utc(g["opsd_last_complete_utc"]),
         opsd_csv_path=Path(g["opsd_csv_path"]),
@@ -280,6 +344,8 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
         overlap_end=parse_utc(g["overlap_check"]["end"]),
         api_wins_on_overlap=bool(g["api_wins_on_overlap"]),
         mtu_15min_from=parse_utc(g["mtu_15min_from"]),
+        weather_model=weather_model,
+        weather_lag_days=weather_lag_days,
     )
 
     zones = tuple(
@@ -294,6 +360,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
             psr_types=_parse_psr_types(z["id"], z.get("psr_types")),
             quantities_areas=_parse_windows(z["id"], z.get("quantities_areas") or [], "quantities_areas", allow_sequence=False),
             consumption_exceptions=_parse_consumption_exceptions(z["id"], z.get("consumption_exceptions"), _parse_psr_types(z["id"], z.get("psr_types"))),
+            weather_points=_parse_weather_points(z["id"], z.get("weather_points")),
         )
         for z in raw["zones"]
     )

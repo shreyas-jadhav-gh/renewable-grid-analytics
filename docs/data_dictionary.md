@@ -1,8 +1,8 @@
 # Data Dictionary
 
 **Project:** Renewable Grid Integration and Price Volatility Analytics
-**Last updated:** 21 October 2026
-**Status:** OPSD source columns inspected; derived metrics and flags defined (section 7) after the literature review. ENTSO-E API and Open-Meteo raw fields will be added when those layers are built.
+**Last updated:** 6 November 2026
+**Status:** OPSD source columns inspected; derived metrics and flags defined (section 7) after the literature review. ENTSO-E raw tables are loaded (section 6.1). Open-Meteo weather is loaded into the raw layer and verified (section 8).
 
 ## 1. Sources
 
@@ -10,7 +10,7 @@
 |---|---|---|---|
 | Open Power System Data (OPSD), time series package, hourly, single-index CSV | Load, day-ahead price, wind and solar generation per zone | 2014-12-31 23:00 UTC to 2020-09-30 23:00 UTC | Free download, https://data.open-power-system-data.org/ |
 | ENTSO-E Transparency Platform, Restful API | Load, generation by production type, day-ahead prices | Prices from 1 Sep 2020 (September 2020 is the overlap check), German prices for the whole period; actual load, actual generation by type (B16 solar, B18 wind offshore, B19 wind onshore) and day-ahead forecasts (load, wind, solar) for every zone over its whole range from 2015; OPSD validates these | Free, token granted 12 Oct 2026 |
-| Open-Meteo, archive API | Wind speed, solar radiation | Matches grid data period | Free, no key for non-commercial use |
+| Open-Meteo, Historical Weather API (`archive-api.open-meteo.com/v1/archive`), model ERA5 only | Temperature, 100 m wind speed, shortwave radiation, cloud cover, precipitation at 3 proxy points per zone (DE, DK_1, IT_NORD, NO_2; none for GB_GBN) | 2015-01-01 to 2026-10-31 UTC (ERA5 is published about 5 days late) | Free, no key. Attribution required, see section 9 |
 
 ## 2. File overview (OPSD)
 
@@ -165,6 +165,77 @@ Computed in SQL in the DEE pipeline and stored in the analytics tables. All are 
 | `anomaly_score`, `is_anomaly` | Isolation Forest score and flag on each hour's combination of price, load, wind, solar and time; for review, never used to delete data | score, flag | Liu, Ting & Zhou (2008); ML layer in data quality |
 | `shap_wind`, `shap_solar` | SHAP contribution of wind and of solar to the modelled price (LightGBM), per hour; averaged per zone and year for the dashboard | EUR/MWh | Lundberg & Lee (2017); explainable ML in the EDA |
 
-## 8. Licensing and reuse
+## 8. Weather (Open-Meteo ERA5, raw layer)
+
+### 8.1 Source and requests
+
+- One fixed model for the whole period, `models=era5`. Without it the API's "best match" mixes in other models over time (a probe on 6 Nov 2026 answered the same point from a different grid cell: 55.5009 / 8.5455 instead of 55.5 / 8.5). The model is pinned in `config/zones.yaml` (`global.weather.model`) and sent on every request.
+- `timezone=GMT`, `wind_speed_unit=ms`. Every answer is checked for GMT with a zero UTC offset.
+- One request per zone and calendar year, all three points of the zone in one call (48 requests for the full backfill, about 1,852 weighted API calls; Open-Meteo counts locations x days/14 x variables/10). The loader pauses 6 s between requests and retries 429/5xx; an hourly or daily limit stops the run.
+- **Range convention.** Everything inside the pipeline is half-open `[start, end)`. Open-Meteo's `end_date` is **inclusive**, so the conversion `end_date = end - 1 day` is done in one place only (`request_params` in `pipelines/ingestion/openmeteo_weather.py`). The default end is `today - 6 days` (inclusive last day, `global.weather.lag_days`), i.e. the exclusive bound is the midnight after that day.
+- Raw JSON is saved exactly as received under `data/raw/openmeteo/weather/<zone>/` (git-ignored), nulls included.
+- **Nulls.** As in every raw table, a value the API did not publish has **no row**, and `value` is NOT NULL. The loader counts nulls per chunk, split into *not yet published* (an unbroken null run that reaches the last hour and starts within 8 days of now) and *real gaps*. A later run fills the unpublished hours (delete-then-insert per chunk).
+
+### 8.2 Tables
+
+`raw.weather_hourly` (`sql/005_raw_weather.sql`), long format, key `(zone_id, point_id, variable, utc_timestamp)`:
+
+| Column | Meaning |
+|---|---|
+| `utc_timestamp` | The API's hourly timestamp, as returned, UTC. Not shifted (see 8.4) |
+| `zone_id`, `point_id` | Zone and proxy point from `weather_points` in `config/zones.yaml` |
+| `variable` | `temperature_2m`, `wind_speed_100m`, `shortwave_radiation`, `cloud_cover`, `precipitation` |
+| `value`, `unit` | As returned; the unit is read from the answer and checked |
+| `model` | `era5` |
+| `source_file`, `loaded_at` | Raw JSON path (relative to the repo root) and load time |
+
+`raw.weather_points`, one row per `(zone_id, point_id, model)`: the requested `requested_lat` / `requested_lon`, the grid cell centre the API answered from (`grid_latitude`, `grid_longitude`), its `elevation` in metres, and `first_seen` / `last_seen`. The loader upserts it on every request and **fails the chunk** if a known point is ever answered from a different cell, or if the cell is more than 0.25 degrees from the requested point.
+
+| Zone | Point | Requested lat / lon | Grid cell lat / lon | Elevation |
+|---|---|---|---|---|
+| DE | husum | 54.48 / 9.05 | 54.50 / 9.00 | 25 m |
+| DE | kassel | 51.32 / 9.50 | 51.25 / 9.50 | 158 m |
+| DE | munich | 48.14 / 11.58 | 48.25 / 11.50 | 524 m |
+| DK_1 | esbjerg | 55.47 / 8.45 | 55.50 / 8.50 | 16 m |
+| DK_1 | aarhus | 56.16 / 10.21 | 56.25 / 10.25 | 8 m |
+| DK_1 | aalborg | 57.05 / 9.92 | 57.00 / 10.00 | 6 m |
+| IT_NORD | turin | 45.07 / 7.69 | 45.00 / 7.75 | 241 m |
+| IT_NORD | milan | 45.46 / 9.19 | 45.50 / 9.25 | 138 m |
+| IT_NORD | bologna | 44.49 / 11.34 | 44.50 / 11.25 | 78 m |
+| NO_2 | stavanger | 58.97 / 5.73 | 58.75 / 5.75 | 1 m |
+| NO_2 | kristiansand | 58.15 / 8.00 | 58.25 / 8.00 | 5 m |
+| NO_2 | arendal | 58.46 / 8.77 | 58.50 / 8.75 | 29 m |
+
+The ERA5 grid is 0.25 degrees, so a point is answered from the nearest cell (Stavanger is the farthest, 0.22 degrees in latitude). The three points are proxies for a zone, not measurements of it; zone averages are built later in the clean layer.
+
+### 8.3 Variables
+
+| Variable | Unit | What the value covers | Notes |
+|---|---|---|---|
+| `temperature_2m` | °C | **Instantaneous**: the value at the timestamp | |
+| `wind_speed_100m` | m/s | **Instantaneous** | 100 m is close to turbine hub height |
+| `shortwave_radiation` | W/m² | **Preceding hour**: mean over the hour *before* the timestamp | Global horizontal irradiance. Open-Meteo: "Shortwave solar radiation as average of the preceding hour" |
+| `cloud_cover` | % | **Instantaneous** | |
+| `precipitation` | mm | **Preceding hour**: sum over the hour before the timestamp | Stored with 0.1 mm precision by Open-Meteo |
+
+### 8.4 One-hour alignment rule
+
+ENTSO-E values are stamped with the **start** of the interval they cover (a value at `T` covers `T` to `T+1h`). Open-Meteo `shortwave_radiation` and `precipitation` are stamped with the **end** of the interval (a value at `T` covers `T-1h` to `T`). So the weather for the interval that a generation value at `T` covers is the radiation (or precipitation) stamped **`T+1h`**. Raw is never shifted; the clean layer joins radiation and precipitation at `T+1h`, and the instantaneous variables (temperature, wind speed, cloud cover) at `T`. This was confirmed on real data (section 8.5, check 4).
+
+### 8.5 Verification results (6 Nov 2026)
+
+Output of `python -m pipelines.quality.weather_verification` (read-only). The full backfill ran on 6 Nov 2026: 48 requests, all ok, 290 s in total (the sum of the per-request times in the log, pauses included).
+
+1. **Completeness.** Window `[2015-01-01, 2026-11-01)` = 4,322 days = 103,728 hours; 4 zones x 3 points x 5 variables = 60 series; expected 6,223,680 rows. Loaded: **6,223,680 rows**, every one of the 60 series has 103,728 rows, first hour 2015-01-01 00:00 UTC, last 2026-10-31 23:00 UTC. Nulls: none, so there are no not-yet-published trailing hours and no gaps (the default end already stops at the last published day). For the record, a probe on 6 Nov 2026 with a window ending 5 Nov got nulls from 1 Nov 00:00 UTC onward; that response is the test fixture `real_DK_1_trailing_nulls_2026-10-30_2026-11-05.json`.
+2. **Physical ranges** (all 1,244,736 rows per variable inside the allowed range): temperature -21.3 to 40.6 °C; wind speed 0.00 to 27.35 m/s; shortwave radiation 0 to 958 W/m² (allowed 0 to 1,100); cloud cover 0 to 100 %; precipitation 0 to 26.9 mm.
+3. **Night radiation.** An hour counts as night only if the sun is below -3 degrees at both `T-1h` and `T` (the value is the mean of the preceding hour); tolerance 5 W/m². Result: **0 night hours above tolerance at all 12 points**, and the maximum radiation in any night hour is 0.00 W/m². Night hours per point are between 42,462 (kristiansand) and 44,510 (bologna). The sun position is computed with the NOAA formulas (no refraction) at the grid cell centre.
+4. **Alignment, Germany 2019 (8,760 hours).** Pearson correlation of DE solar generation (B16, quarter-hours averaged to hourly, `raw.entsoe_quantities` zone `DE`) at `T` with the mean `shortwave_radiation` of the three DE points at: `T-1h` 0.8185; `T` 0.9337; **`T+1h` 0.9774**. The best match is `T+1h`, as the rule in 8.4 predicts.
+5. **Plausibility, DK_1 2019 (8,760 hours).** Hourly wind generation (B18 + B19) vs the mean `wind_speed_100m` of the three DK_1 points at the same hour: Pearson **0.9252**, Spearman **0.9489**. This is an association, not a model.
+
+## 9. Licensing and reuse
 
 Access to ENTSO-E data is free of charge under Regulation (EU) No 543/2013. Terms for reuse have varied over time, so the current Terms and Conditions must be read and cited. OPSD notes that most of its source data is not under an open licence. The repository is private, and raw data files are excluded from version control.
+
+**Weather data attribution** (wording from the Open-Meteo licence page, https://open-meteo.com/en/licence, read on 6 Nov 2026). Open-Meteo API data are offered under Attribution 4.0 International (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/). The page asks users to "give appropriate credit, provide a link to the licence, and indicate if changes were made" and to include a link next to any location where the data are displayed, for example "Weather data by Open-Meteo.com" linking to https://open-meteo.com/. Our use changes the data (hourly values are averaged over points and aligned in the clean layer). Credit line to use in the report, slides and dashboard: **Weather data by [Open-Meteo.com](https://open-meteo.com/), CC BY 4.0.**
+
+Open-Meteo's Historical Weather API documentation gives this acknowledgement for ERA5 data: **"Generated using Copernicus Climate Change Service information 2022."** The reanalysis cited there is Hersbach, H., et al. (2023), *ERA5 hourly data on single levels from 1940 to present*, ECMWF, https://doi.org/10.24381/cds.adbb2d47. The licence page also lists "Weather reanalysis, air quality forecasts and elevation data from Copernicus Climate Change Service C3S" as a source. Suggested software citation from the licence page: Zippenfenig, P. (2023). *Open-Meteo.com Weather API* [Computer software]. Zenodo. https://doi.org/10.5281/ZENODO.7970649.

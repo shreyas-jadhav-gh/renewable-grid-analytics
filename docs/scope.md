@@ -32,7 +32,11 @@ This replaces the earlier five-zone plan.
 |---|---|---|---|
 | Batch history | Open Power System Data, hourly time series CSV | 2015 to 30 Sep 2020 | Downloaded and inspected |
 | Recent data | ENTSO-E Transparency Platform REST API (entsoe-py) | Prices from 1 Sep 2020 (September 2020 is the overlap check), German prices for the whole period; actual load, actual generation by type and day-ahead forecasts (load, wind, solar) for every zone over its whole range from 2015. OPSD is a validation source for load, wind and solar | API access granted 12 Oct 2026; token in `.env`, never in git; test calls passed |
-| Weather | Open-Meteo archive API | Matches grid data period | Not yet pulled |
+| Weather | Open-Meteo Historical Weather API, model ERA5 only; 5 variables at 3 proxy points per zone (DE, DK_1, IT_NORD, NO_2; none for GB_GBN) | 2015-01-01 to 2026-10-31 UTC (ERA5 lags about 5 days; default end = today minus 6 days) | Loaded into `raw.weather_hourly` on 6 Nov 2026: 6,223,680 rows, complete (details and verification in `docs/data_dictionary.md` section 8). Attribution: see below |
+
+Weather data by [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0, changes made: hourly values are aligned and averaged). "Generated using Copernicus Climate Change Service information 2022." (ERA5, Hersbach et al. 2023, https://doi.org/10.24381/cds.adbb2d47).
+
+Weather alignment rule: ENTSO-E values are stamped with the start of their interval, Open-Meteo `shortwave_radiation` and `precipitation` with the end of theirs (the preceding hour). The clean layer therefore joins those two at `T+1h`; raw is not shifted. Confirmed on 2019 German solar data: correlation with radiation at `T-1h`, `T`, `T+1h` is 0.8185, 0.9337, 0.9774.
 
 ## 5. Integration rules
 

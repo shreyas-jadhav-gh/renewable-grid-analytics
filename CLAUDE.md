@@ -53,7 +53,12 @@ Sources:
   forecasts of load, wind and solar for **every `api: true` zone over its whole range from 2015**. German quantities use
   the Germany-only area `Area.DE` (= the four control areas), not DE_AT_LU / DE_LU; prices keep those bidding zones.
   Limit is 400 requests/min: throttle to about 6-7 requests/s with retries and backoff.
-- **Open-Meteo** historical weather API (JSON, no key): wind speed and solar radiation at representative locations.
+- **Open-Meteo** Historical Weather API (JSON, no key), ONE model for the whole period, `models=era5` ("best match" mixes in
+  other models over time). Hourly `temperature_2m`, `wind_speed_100m` (m/s), `shortwave_radiation`, `cloud_cover`,
+  `precipitation`, `timezone=GMT`, at 3 proxy points per zone (`weather_points` in `config/zones.yaml`: DE Husum/Kassel/Munich,
+  DK_1 Esbjerg/Aarhus/Aalborg, IT_NORD Turin/Milan/Bologna, NO_2 Stavanger/Kristiansand/Arendal; none for GB_GBN). ERA5 is
+  about 5 days late: default end = today minus 6 days. Loader: `python -m pipelines.ingestion.openmeteo_weather`, one request
+  per zone-year, 6 s pause; tables `raw.weather_hourly` and `raw.weather_points` (`sql/005`).
 - Rejected on purpose: the OPSD Austrian price column (whole numbers, about 6.4 EUR/MWh off), NASA POWER, any cloud
   service (no S3, no Databricks), streaming (no Kafka/Flink).
 
@@ -77,6 +82,17 @@ Integration rules:
   (load 0.9984, solar 1.0013, wind 0.9980). Gaps stay empty: DE load and actual generation are complete (forecasts miss
   one day each); DK_1, IT_NORD and NO_2 have holes listed in 6.1 (IT_NORD B18 and NO_2 B16 actuals have no rows).
   The 2 Nov backfill took 576 requests and 82 min and gave about 6.16 M rows.
+- Weather: raw keeps what the API returned (no shifting, no averaging over points). A missing value has no row (value NOT NULL);
+  the saved JSON keeps the null. Open-Meteo `end_date` is inclusive; our ranges stay half-open and are converted only in
+  `request_params`. **One-hour alignment rule:** `shortwave_radiation` and `precipitation` cover the hour BEFORE their
+  timestamp, ENTSO-E values cover the hour AFTER theirs, so the clean layer joins those two at `T+1h` (temperature, wind
+  speed, cloud cover at `T`). Confirmed for DE solar 2019: Pearson 0.8185 / 0.9337 / 0.9774 for radiation at T-1h / T / T+1h.
+  A point answered from a different grid cell than before, or more than 0.25 degrees from the request, fails the chunk.
+  Backfill 6 Nov 2026: 48 requests, 6,223,680 rows = 4,322 days x 24 x 60 series, no gaps, no unpublished hours; all
+  ranges physical; no night radiation above 5 W/m2; DK_1 2019 wind generation vs wind speed: Pearson 0.9252, Spearman 0.9489
+  (`python -m pipelines.quality.weather_verification`, results in `docs/data_dictionary.md` section 8.5).
+  Attribution (CC BY 4.0) and the Copernicus/ERA5 credit line: `docs/data_dictionary.md` section 9; use them in the report,
+  slides and dashboard.
 - Consumption-series guard: an actual-generation answer with a non-zero `outBiddingZone` series fails the chunk. One
   deliberate exception, in `config/zones.yaml` (`consumption_exceptions`): IT_NORD, `generation_actual`, B19, only within
   [2017-07-01, 2019-01-01) UTC. There the out series (29 hours, 262 MWh, only in hours where the in series is empty) is

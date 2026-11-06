@@ -278,3 +278,75 @@ def test_consumption_exceptions_must_be_a_non_empty_list(tmp_path: Path) -> None
     f.write_text(_zones_text_with(EXCEPTION_BLOCK, "    consumption_exceptions: []\n"), encoding="utf-8")
     with pytest.raises(ValueError, match="non-empty list"):
         load_zones(f)
+
+
+# ---------- weather_points and global.weather ----------
+
+
+def test_weather_global_settings_pin_era5_with_a_six_day_lag() -> None:
+    g = load_zones().global_
+    assert (g.weather_model, g.weather_lag_days) == ("era5", 6)
+
+
+def test_every_api_zone_has_three_weather_points_and_gb_none() -> None:
+    cfg = load_zones()
+    assert {z.id: [p.point_id for p in z.weather_points] for z in cfg.zones} == {
+        "DK_1": ["esbjerg", "aarhus", "aalborg"],
+        "DE": ["husum", "kassel", "munich"],
+        "IT_NORD": ["turin", "milan", "bologna"],
+        "NO_2": ["stavanger", "kristiansand", "arendal"],
+        "GB_GBN": [],
+    }
+
+
+def test_weather_point_coordinates_are_read_as_floats() -> None:
+    p = load_zones().zone("DK_1").weather_points[0]
+    assert (p.name, p.lat, p.lon) == ("Esbjerg", 55.47, 8.45)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "match"),
+    [
+        ("lat: 55.47, lon: 8.45", "lat: 155.47, lon: 8.45", "lat must be"),
+        ("lat: 55.47, lon: 8.45", "lat: 55.47, lon: 208.45", "lon must be"),
+        ("lat: 55.47, lon: 8.45", 'lat: "55.47", lon: 8.45', "lat must be"),
+        ("lat: 55.47, lon: 8.45", "lat: true, lon: 8.45", "lat must be"),
+        ("point_id: esbjerg", "point_id: Esbjerg", "point_id must be"),
+        ("point_id: aarhus", "point_id: esbjerg", "appears twice"),
+        ("{point_id: esbjerg, name: Esbjerg, lat: 55.47, lon: 8.45}", "{point_id: esbjerg, name: Esbjerg, lat: 55.47}", "exactly the keys"),
+        ("name: Esbjerg", 'name: ""', "name must be"),
+    ],
+    ids=["lat-range", "lon-range", "lat-string", "lat-bool", "id-uppercase", "id-repeated", "missing-key", "empty-name"],
+)
+def test_bad_weather_points_are_rejected(tmp_path: Path, old: str, new: str, match: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with(old, new), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_zones(f)
+
+
+def test_weather_points_must_be_a_non_empty_list(tmp_path: Path) -> None:
+    text = Path("config/zones.yaml").read_text(encoding="utf-8")
+    block = text[text.index("    weather_points:\n      - {point_id: esbjerg"):]
+    block = block[: block.index("    start:")]
+    f = tmp_path / "zones.yaml"
+    f.write_text(text.replace(block, "    weather_points: []\n", 1), encoding="utf-8")
+    with pytest.raises(ValueError, match="weather_points must be a non-empty list"):
+        load_zones(f)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "match"),
+    [
+        ("    model: era5\n", "    model: ''\n", "model must be"),
+        ("    lag_days: 6\n", "    lag_days: -1\n", "lag_days must be"),
+        ("    lag_days: 6\n", "    lag_days: '6'\n", "lag_days must be"),
+        ("    lag_days: 6\n", "", "global.weather needs"),
+    ],
+    ids=["empty-model", "negative-lag", "string-lag", "missing-lag"],
+)
+def test_bad_weather_settings_are_rejected(tmp_path: Path, old: str, new: str, match: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with(old, new), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_zones(f)

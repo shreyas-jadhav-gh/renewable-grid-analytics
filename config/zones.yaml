@@ -22,8 +22,17 @@
 # - `consumption_exceptions` (optional per zone): list of {measure, psr_type, start, end}. Inside that half-open
 #   range a non-zero consumption series in an actual-generation answer is dropped (and logged) instead of failing
 #   the chunk. Only IT_NORD wind onshore 2017-07..2018-12 uses it; the guard is unchanged everywhere else.
+# - `weather_points` (optional per zone): list of {point_id, name, lat, lon}, the proxy locations whose
+#   Open-Meteo weather stands in for the zone (3 per zone). point_id is lowercase and unique within the
+#   zone; a zone without the key (GB_GBN) gets no weather. Zone averages are built later, in the clean layer.
 
 global:
+  # Open-Meteo Historical Weather API. ONE model for the whole period, so the series is consistent
+  # ("best match" mixes in ECMWF IFS from 2017). lag_days: the default end of a weather load is
+  # today - lag_days (UTC); ERA5 is published about 5 days late, the sixth day is a safety margin.
+  weather:
+    model: era5
+    lag_days: 6
   # Start of the last complete OPSD hour: OPSD is complete for hours whose start is <= this value.
   # Its final row (23:00 UTC) is only partly filled and has no prices.
   opsd_last_complete_utc: "2020-09-30T22:00:00Z"
@@ -64,6 +73,10 @@ zones:
         # The loader drops sequence 2 only if every dropped value is within 0.005 EUR/MWh of the kept
         # series at the same timestamp and every dropped timestamp exists there; otherwise the chunk fails.
         ignore_sequences: [2]
+    weather_points:
+      - {point_id: esbjerg, name: Esbjerg, lat: 55.47, lon: 8.45}
+      - {point_id: aarhus, name: Aarhus, lat: 56.16, lon: 10.21}
+      - {point_id: aalborg, name: Aalborg, lat: 57.05, lon: 9.92}
     start: "2015-01-01T00:00:00Z"   # OPSD's own first row is 2014-12-31T23:00:00Z
     end: null
 
@@ -97,6 +110,10 @@ zones:
         # Optional on any area: `sequence: N` is sent as the classificationSequence filter. An area
         # without it sends no filter, and the loader fails a chunk whose answer has several sequences.
         sequence: 1
+    weather_points:
+      - {point_id: husum, name: Husum, lat: 54.48, lon: 9.05}
+      - {point_id: kassel, name: Kassel, lat: 51.32, lon: 9.50}
+      - {point_id: munich, name: Munich, lat: 48.14, lon: 11.58}
     start: "2015-01-01T00:00:00Z"
     end: null
 
@@ -123,6 +140,10 @@ zones:
       - area: IT_NORD
         start: "2015-01-01T00:00:00Z"
         end: null
+    weather_points:
+      - {point_id: turin, name: Turin, lat: 45.07, lon: 7.69}
+      - {point_id: milan, name: Milan, lat: 45.46, lon: 9.19}
+      - {point_id: bologna, name: Bologna, lat: 44.49, lon: 11.34}
     start: "2015-01-01T00:00:00Z"
     end: null
 
@@ -138,6 +159,10 @@ zones:
       - area: NO_2
         start: "2015-01-01T00:00:00Z"
         end: null
+    weather_points:
+      - {point_id: stavanger, name: Stavanger, lat: 58.97, lon: 5.73}
+      - {point_id: kristiansand, name: Kristiansand, lat: 58.15, lon: 8.00}
+      - {point_id: arendal, name: Arendal, lat: 58.46, lon: 8.77}
     start: "2015-01-01T00:00:00Z"
     end: null
 
