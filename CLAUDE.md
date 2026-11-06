@@ -119,6 +119,23 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   - Set `PYSPARK_PYTHON` and `PYSPARK_DRIVER_PYTHON` to `sys.executable` in the session builder (Windows).
   - Keep `spark.driver.memory` modest (about 4g).
   - If Spark fails on Windows with a winutils / HADOOP_HOME error, stop and tell me before installing anything.
+- Incremental updates: `python -m pipelines.orchestration.run_incremental [--components prices,quantities,weather] [--zone Z] [--dry-run]`
+  (every zone with `api: true`). Window per source, UTC half-open, start = day of (latest loaded - look-back): prices -3 days to
+  the end of tomorrow; actuals -7 days to now; day-ahead forecasts -7 days to the end of tomorrow; weather -10 days to its own
+  `lag_days` end. Look-backs are in `global.incremental` of `config/zones.yaml`. The look-back is the ONLY catch-up (tested:
+  latest 10 days old -> window starts at latest minus look-back); older gaps go to the manual loaders and show as 'behind'.
+  Never change a loader so that it deletes more than the chunk it fetched: each window replaces only rows inside itself
+  (`tests/test_incremental_window_scope.py`). The `before_replace` hook (`pipelines/common/guards.py`) is the no-shrink guard:
+  an answer that lacks a stored value in the window fails that chunk and writes nothing; it also counts `revised_values`
+  (same key, new value; information only). Run log in schema `ops` (`ops.runs` with `git_commit`/`git_dirty`, `ops.run_items`,
+  `ops.freshness`; `sql/006_ops_schema_admin.sql` was run once by the admin: `psql -U postgres -d grid_analytics -f
+  sql/006_ops_schema_admin.sql`; `sql/007` is applied by the pipeline); text log per run in `logs/` (git-ignored). Lock file
+  `logs/run_incremental.lock` (stale after 2 h or dead pid, reported and cleared). Exit codes: 0 fine (series 'behind' =
+  status 'warning', still 0), 1 a chunk failed, 3 lock held, 4 ops schema missing. Trial 6 Nov 2026 (`dirty` tree): run 1
+  added 1,920 price rows and 9,057 quantity rows (prices +480 per zone = 5 days), 0 weather, 669 revised values, 0 failed;
+  run 2 (4 min later) added 0 price/weather rows and 13 quantity rows the source had just published, 17 revised values.
+  Freshness: 34 ok, 3 absent (known), 3 behind: DK_1 actual generation B16/B18/B19 stops at 2026-11-04 07:45 UTC in the
+  ENTSO-E answer itself (source lag, about 41 h at the time).
 - Database: create a dedicated login role for the pipeline (password in `.env`); do not use `postgres` in pipeline code.
 - Orchestration: Apache Airflow is the target, but it does not run natively on Windows (needs WSL2 or Docker).
   Fallback: a scheduled Python script via Windows Task Scheduler. Do not install Airflow without asking.

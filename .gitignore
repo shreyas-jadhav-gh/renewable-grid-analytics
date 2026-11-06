@@ -181,3 +181,5 @@ cython_debug/
 .cursorindexingignore
 
 data/
+# Run logs and the run lock of the incremental update (pipelines/orchestration)
+logs/

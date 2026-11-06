@@ -350,3 +350,47 @@ def test_bad_weather_settings_are_rejected(tmp_path: Path, old: str, new: str, m
     f.write_text(_zones_text_with(old, new), encoding="utf-8")
     with pytest.raises(ValueError, match=match):
         load_zones(f)
+
+
+# ---------- global.incremental ----------
+
+
+def test_incremental_settings_are_read() -> None:
+    inc = load_zones().global_.incremental
+    assert (inc.lookback_prices, inc.lookback_quantities, inc.lookback_weather) == (3, 7, 10)
+    assert inc.stale_lock_hours == 2
+    assert (inc.day_ahead_expected_after_utc_hour, inc.actual_max_lag_hours, inc.weather_max_lag_days) == (16, 6, 1)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "match"),
+    [
+        ("{prices: 3, quantities: 7, weather: 10}", "{prices: 0, quantities: 7, weather: 10}", "lookback_days.prices"),
+        ("{prices: 3, quantities: 7, weather: 10}", "{prices: 3, quantities: '7', weather: 10}", "lookback_days.quantities"),
+        ("{prices: 3, quantities: 7, weather: 10}", "{prices: 3, quantities: 7, weather: 10.5}", "lookback_days.weather"),
+        ("{prices: 3, quantities: 7, weather: 10}", "{prices: 3, quantities: 7}", "exactly the keys"),
+        ("{prices: 3, quantities: 7, weather: 10}", "{prices: 3, quantities: 7, weather: 10, extra: 1}", "exactly the keys"),
+        ("    stale_lock_hours: 2\n", "    stale_lock_hours: 0\n", "stale_lock_hours"),
+        ("    stale_lock_hours: 2\n", "    stale_lock_hours: true\n", "stale_lock_hours"),
+        ("day_ahead_expected_after_utc_hour: 16", "day_ahead_expected_after_utc_hour: 24", "day_ahead_expected_after_utc_hour"),
+        ("actual_max_lag_hours: 6", "actual_max_lag_hours: 0", "actual_max_lag_hours"),
+        ("weather_max_lag_days: 1", "weather_max_lag_days: -1", "weather_max_lag_days"),
+    ],
+    ids=["zero-lookback", "string-lookback", "float-lookback", "missing-key", "extra-key", "zero-lock-hours", "bool-lock-hours",
+         "hour-24", "zero-lag", "negative-weather-lag"],
+)
+def test_bad_incremental_settings_are_rejected(tmp_path: Path, old: str, new: str, match: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with(old, new), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_zones(f)
+
+
+def test_the_incremental_block_is_required(tmp_path: Path) -> None:
+    text = Path("config/zones.yaml").read_text(encoding="utf-8")
+    start = text.index("  incremental:\n")
+    end = text.index("  # Start of the last complete OPSD hour")
+    f = tmp_path / "zones.yaml"
+    f.write_text(text[:start] + text[end:], encoding="utf-8")
+    with pytest.raises(ValueError, match="global.incremental"):
+        load_zones(f)

@@ -28,6 +28,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from pipelines.common import db
 from pipelines.common.config import ZonesConfig, load_zones
+from pipelines.common.guards import BeforeReplace, ShrinkError, check_no_shrink
 from pipelines.ingestion.entsoe_client import EntsoeClient, EntsoeError, RawResponse, save_raw
 from pipelines.ingestion.entsoe_common import (
     REPO_ROOT,
@@ -421,6 +422,20 @@ def replace_chunk_rows(
     return replace_rows(conn, out, chunk, source_file, table, WRITE_COLUMNS, scope, loaded_at)
 
 
+def shrink_guard(conn: Connection, rows: pd.DataFrame, chunk: QuantityChunk, table: str = TARGET_TABLE) -> int:
+    """`before_replace` hook for incremental runs: refuse an answer that lacks stored values; return revised values.
+
+    The scope is the same one the delete uses: zone, area, measure, and the production type when the chunk asked for one.
+    """
+    scope = {"zone_id": chunk.zone_id, "area": chunk.area, "measure": chunk.measure}
+    if chunk.psr_type:
+        scope["psr_type"] = chunk.psr_type
+    return check_no_shrink(
+        conn, table, rows.assign(measure=chunk.measure), ["measure", "psr_type", "utc_timestamp", "resolution_minutes", "series_key"],
+        scope, chunk.start, chunk.end, f"{chunk.area} {chunk.month}",
+    )
+
+
 # --- one chunk, end to end ------------------------------------------------------------------------
 
 
@@ -437,11 +452,14 @@ def load_chunk(
     chunk: QuantityChunk,
     raw_dir: Path = RAW_DIR,
     table: str = TARGET_TABLE,
+    before_replace: BeforeReplace | None = None,
 ) -> ChunkReport:
     """Fetch, save the raw XML, parse, screen the series, and replace the chunk's rows. Never raises for data or API problems.
 
     A failure is returned as status 'failed' so the other chunks still run; nothing is written for a
     failed chunk (its raw file stays). `begin` opens a transaction (production: engine.begin).
+    `before_replace` (incremental runs) is called inside that transaction just before the delete: it may
+    refuse the chunk with ShrinkError and returns the number of revised values.
     """
     try:
         fetched_at = datetime.now(UTC)
@@ -464,8 +482,9 @@ def load_chunk(
             logger.warning("%s %s: no rows in the answer; existing rows are kept", chunk.area, chunk.month)
             return ChunkReport(chunk, "empty", n_series=parsed.n_timeseries, message="(existing rows kept)")
         with begin() as conn:
+            revised = before_replace(conn, rows, chunk) if before_replace else None
             written = replace_chunk_rows(conn, rows, chunk, relative_path(path), table, fetched_at)
-    except (EntsoeError, EntsoeParseError) as exc:
+    except (EntsoeError, EntsoeParseError, ShrinkError) as exc:
         return ChunkReport(chunk, "failed", message=f"{type(exc).__name__}: {exc}")
     except SQLAlchemyError as exc:
         return ChunkReport(chunk, "failed", message=f"database error ({type(exc).__name__})")
@@ -480,6 +499,7 @@ def load_chunk(
         detail="/".join(sorted(rows["unit"].unique())),
         n_series=rows["series_key"].nunique(),
         message=note,
+        revised_values=revised,
     )
 
 

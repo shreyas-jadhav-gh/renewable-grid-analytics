@@ -218,6 +218,43 @@ def _parse_weather_settings(value: Any) -> tuple[str, int]:
     return model.strip(), lag
 
 
+def _whole_number(path: str, value: Any, low: int, high: int) -> int:
+    """A YAML whole number within [low, high]; bools, floats and strings are refused."""
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"{path} must be a whole number from {low} to {high}, got {value!r}")
+    return value
+
+
+def _exact_keys(path: str, value: Any, keys: set[str]) -> dict[str, Any]:
+    """Require a mapping with exactly these keys, so a typo cannot silently fall back to a default."""
+    if not isinstance(value, dict) or set(value) != keys:
+        raise ValueError(f"{path} needs exactly the keys {sorted(keys)}, got {value!r}")
+    return value
+
+
+def _parse_incremental(value: Any) -> IncrementalConfig:
+    """Read `global.incremental`: look-back lengths, the stale-lock age and the freshness expectations.
+
+    Why strict: these numbers decide how much history an unattended run re-fetches and when a series
+    counts as 'behind'; a typo must stop the run, not change it quietly.
+    """
+    top = _exact_keys("global.incremental", value, {"lookback_days", "stale_lock_hours", "freshness"})
+    look = _exact_keys("global.incremental.lookback_days", top["lookback_days"], {"prices", "quantities", "weather"})
+    fresh = _exact_keys(
+        "global.incremental.freshness", top["freshness"],
+        {"day_ahead_expected_after_utc_hour", "actual_max_lag_hours", "weather_max_lag_days"},
+    )
+    return IncrementalConfig(
+        lookback_prices=_whole_number("lookback_days.prices", look["prices"], 1, 60),
+        lookback_quantities=_whole_number("lookback_days.quantities", look["quantities"], 1, 60),
+        lookback_weather=_whole_number("lookback_days.weather", look["weather"], 1, 60),
+        stale_lock_hours=_whole_number("stale_lock_hours", top["stale_lock_hours"], 1, 24),
+        day_ahead_expected_after_utc_hour=_whole_number("freshness.day_ahead_expected_after_utc_hour", fresh["day_ahead_expected_after_utc_hour"], 0, 23),
+        actual_max_lag_hours=_whole_number("freshness.actual_max_lag_hours", fresh["actual_max_lag_hours"], 1, 48),
+        weather_max_lag_days=_whole_number("freshness.weather_max_lag_days", fresh["weather_max_lag_days"], 0, 10),
+    )
+
+
 def _parse_windows(zone_id: str, items: list[dict[str, Any]], key: str, allow_sequence: bool) -> tuple[AreaWindow, ...]:
     """Parse a list of area windows; `quantities_areas` may not carry auction-sequence settings."""
     windows = []
@@ -299,6 +336,19 @@ class Zone:
 
 
 @dataclass(frozen=True)
+class IncrementalConfig:
+    """Settings of the incremental (daily/hourly) update run; see pipelines/orchestration."""
+
+    lookback_prices: int = 3  # days re-fetched before the latest loaded price
+    lookback_quantities: int = 7  # days re-fetched before the latest loaded load / generation / forecast
+    lookback_weather: int = 10  # days re-fetched before the latest loaded weather hour
+    stale_lock_hours: int = 2  # a run lock older than this is reported and cleared
+    day_ahead_expected_after_utc_hour: int = 16  # from this UTC hour on, tomorrow's day-ahead data should exist
+    actual_max_lag_hours: int = 6  # actual load / generation may trail 'now' by this much before it is 'behind'
+    weather_max_lag_days: int = 1  # weather may trail its expected last hour by this many days
+
+
+@dataclass(frozen=True)
 class GlobalConfig:
     """Settings shared by all zones (handover, overlap window, 15-minute regime)."""
 
@@ -311,6 +361,7 @@ class GlobalConfig:
     mtu_15min_from: datetime
     weather_model: str = "era5"  # the ONE Open-Meteo model for the whole period (no 'best match' mixing)
     weather_lag_days: int = 6  # default weather end = today - this many days (ERA5 is ~5 days behind)
+    incremental: IncrementalConfig = IncrementalConfig()
 
 
 @dataclass(frozen=True)
@@ -346,6 +397,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
         mtu_15min_from=parse_utc(g["mtu_15min_from"]),
         weather_model=weather_model,
         weather_lag_days=weather_lag_days,
+        incremental=_parse_incremental(g.get("incremental")),
     )
 
     zones = tuple(

@@ -256,6 +256,7 @@ class BaseChunkReport:
     detail: str = "-"  # currencies for prices, units for quantities
     n_series: int = 0
     message: str = ""
+    revised_values: int | None = None  # stored values that changed (same key, new value); None = the no-shrink guard was not used
     detail_label: ClassVar[str] = "detail"
 
     def line(self) -> str:
@@ -264,6 +265,8 @@ class BaseChunkReport:
             f"{self.chunk.area:8s} {self.chunk.month} {self.status:6s} rows={self.rows} res={self.resolutions} "
             f"series={self.n_series} missing={self.missing} {self.detail_label}={self.detail} {span}"
         )
+        if self.revised_values is not None:
+            line += f" revised_values={self.revised_values}"
         return f"{line} {self.message}".rstrip()
 
 

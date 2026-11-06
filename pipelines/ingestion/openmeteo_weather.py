@@ -33,6 +33,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from pipelines.common import db
 from pipelines.common.config import WeatherPoint, ZonesConfig, load_zones
+from pipelines.common.guards import BeforeReplace, ShrinkError, check_no_shrink
 from pipelines.ingestion.entsoe_client import save_raw
 from pipelines.ingestion.entsoe_common import REPO_ROOT, parse_bound, relative_path, split_periods, unique_raw_path
 from pipelines.ingestion.openmeteo_client import OpenMeteoClient, OpenMeteoError, OpenMeteoLimitError
@@ -368,6 +369,14 @@ def replace_weather_rows(
     return len(out)
 
 
+def shrink_guard(conn: Connection, rows: pd.DataFrame, chunk: WeatherChunk, table: str = HOURLY_TABLE) -> int:
+    """`before_replace` hook for incremental runs: refuse an answer that lacks stored hours; return revised values."""
+    return check_no_shrink(
+        conn, table, rows, ["point_id", "variable", "utc_timestamp"],
+        {"zone_id": chunk.zone_id, "point_id": [p.point_id for p in chunk.points]}, chunk.start, chunk.end, chunk.label,
+    )
+
+
 # --- one chunk, end to end ------------------------------------------------------------------------
 
 
@@ -382,9 +391,12 @@ class ChunkReport:
     real_nulls: int = 0  # nulls anywhere else: gaps
     message: str = ""
     abort: bool = False  # True when the whole run should stop (request budget used up)
+    revised_values: int | None = None  # stored values that changed; None = the no-shrink guard was not used
 
     def line(self) -> str:
         line = f"{self.chunk.label} {self.status:6s} rows={self.rows} points={len(self.chunk.points)} not_yet_published={self.trailing_nulls} gaps={self.real_nulls}"
+        if self.revised_values is not None:
+            line += f" revised_values={self.revised_values}"
         return f"{line} {self.message}".rstrip()
 
 
@@ -396,11 +408,14 @@ def load_chunk(
     hourly_table: str = HOURLY_TABLE,
     points_table: str = POINTS_TABLE,
     now: datetime | None = None,
+    before_replace: BeforeReplace | None = None,
 ) -> ChunkReport:
     """Fetch, save the raw JSON, parse and guard, then upsert the grid cells and replace the rows in one transaction.
 
     Never raises for data or API problems: a failure is returned as status 'failed' so the other chunks
     still run; nothing is written for a failed chunk (its raw file stays). `begin` opens a transaction.
+    `before_replace` (incremental runs) is called inside that transaction just before the delete: it may
+    refuse the chunk with ShrinkError and returns the number of revised values.
     """
     try:
         fetched_at = datetime.now(UTC)
@@ -413,14 +428,15 @@ def load_chunk(
             return ChunkReport(chunk, "empty", trailing_nulls=parsed.trailing_nulls, real_nulls=parsed.real_nulls, message="(existing rows kept)")
         with begin() as conn:
             record_grid_cells(conn, chunk, parsed.cells, fetched_at, points_table)
+            revised = before_replace(conn, parsed.rows, chunk) if before_replace else None
             written = replace_weather_rows(conn, parsed.rows, chunk, relative_path(path), hourly_table, fetched_at)
     except OpenMeteoLimitError as exc:
         return ChunkReport(chunk, "failed", message=f"{type(exc).__name__}: {exc}", abort=True)
-    except (OpenMeteoError, WeatherDataError) as exc:
+    except (OpenMeteoError, WeatherDataError, ShrinkError) as exc:
         return ChunkReport(chunk, "failed", message=f"{type(exc).__name__}: {exc}")
     except SQLAlchemyError as exc:
         return ChunkReport(chunk, "failed", message=f"database error ({type(exc).__name__})")
-    return ChunkReport(chunk, "ok", rows=written, trailing_nulls=parsed.trailing_nulls, real_nulls=parsed.real_nulls)
+    return ChunkReport(chunk, "ok", rows=written, trailing_nulls=parsed.trailing_nulls, real_nulls=parsed.real_nulls, revised_values=revised)
 
 
 # --- command line ---------------------------------------------------------------------------------

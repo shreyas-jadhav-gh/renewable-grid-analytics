@@ -239,3 +239,38 @@ Access to ENTSO-E data is free of charge under Regulation (EU) No 543/2013. Term
 **Weather data attribution** (wording from the Open-Meteo licence page, https://open-meteo.com/en/licence, read on 6 Nov 2026). Open-Meteo API data are offered under Attribution 4.0 International (CC BY 4.0, https://creativecommons.org/licenses/by/4.0/). The page asks users to "give appropriate credit, provide a link to the licence, and indicate if changes were made" and to include a link next to any location where the data are displayed, for example "Weather data by Open-Meteo.com" linking to https://open-meteo.com/. Our use changes the data (hourly values are averaged over points and aligned in the clean layer). Credit line to use in the report, slides and dashboard: **Weather data by [Open-Meteo.com](https://open-meteo.com/), CC BY 4.0.**
 
 Open-Meteo's Historical Weather API documentation gives this acknowledgement for ERA5 data: **"Generated using Copernicus Climate Change Service information 2022."** The reanalysis cited there is Hersbach, H., et al. (2023), *ERA5 hourly data on single levels from 1940 to present*, ECMWF, https://doi.org/10.24381/cds.adbb2d47. The licence page also lists "Weather reanalysis, air quality forecasts and elevation data from Copernicus Climate Change Service C3S" as a source. Suggested software citation from the licence page: Zippenfenig, P. (2023). *Open-Meteo.com Weather API* [Computer software]. Zenodo. https://doi.org/10.5281/ZENODO.7970649.
+
+## 10. Operations tables (`ops` schema, incremental update run)
+
+Written by `python -m pipelines.orchestration.run_incremental` (see `docs/scope.md` section 7.1). The schema is created once by an admin (`sql/006_ops_schema_admin.sql`, owner `grid_pipeline`); the tables come from `sql/007_ops_run_log.sql`. These tables describe the pipeline, not the grid data. A plain-text log of every run is also written to `logs/run_incremental_<UTC time>.log` (git-ignored).
+
+`ops.runs`, one row per run:
+
+| Column | Meaning |
+|---|---|
+| `run_id`, `started_at`, `finished_at` | Run number and times (UTC). `finished_at` is null while running, or for a run that died |
+| `components`, `zones`, `args` | What was asked for (`zones` is `all` unless `--zone` was used) |
+| `status` | `running`, `ok`, `warning` (all chunks fine, but at least one series is behind), `failed` (at least one chunk failed), `abandoned` (the process ended without finishing; set by the next run) |
+| `exit_code` | 0 for `ok` and `warning`, 1 for `failed`. Exit codes 3 (lock held) and 4 (ops schema missing) write no row |
+| `git_commit`, `git_dirty` | `git rev-parse HEAD` and whether there were uncommitted changes; null if git is unavailable. Evidence that the code stayed frozen during the 7-day run |
+| `host`, `pid`, `log_file`, `lock_notes`, `message` | Machine, process, text log path, a stale lock that was cleared, and a one-line summary |
+
+`ops.run_items`, one row per run, component and zone: `window_start` / `window_end` (earliest start and latest end over the component's windows), `chunks_ok`, `chunks_empty`, `chunks_failed`, `rows_written` (rows replaced in the window, not net new rows), `revised_values`, `status` (`failed` if any chunk failed, `empty` if there was no chunk with data, else `ok`) and `error_message`.
+
+`revised_values` counts stored values inside the window whose number changed in the new answer (same key, different value, tolerance 1e-9). It is information only: the source revises actual load and generation, and re-publishes day-ahead forecasts, and the run never treats this as an error.
+
+`ops.freshness`, one row per run and series: `latest_utc` (newest interval start loaded; null = never loaded), `expected_utc` (the threshold it should reach), `behind_hours` and `status`:
+- `ok`, `behind`, or `absent` (never had a row; known for IT_NORD wind offshore actual and forecast and for NO_2 solar actual; not counted as behind).
+- Thresholds (`global.incremental.freshness` in `config/zones.yaml`): day-ahead data (prices and forecasts) must reach 3 hours before the end of tomorrow from 16:00 UTC on, and the end of today before that; actual load and generation must be at most 6 hours old; weather at most 1 day older than its last expected hour.
+
+**Trial results, 6 Nov 2026** (real runs, tree not yet committed, so `git_dirty` is true in both rows):
+
+| | Run 1 (07:19 UTC, 237 s) | Run 2 (4 minutes later) |
+|---|---|---|
+| Groups ok / failed | 12 / 0 | 12 / 0 |
+| Rows replaced in windows | 48,880 | 37,498 |
+| Net new rows | prices +1,920 (+480 per zone = 5 days x 96 quarter-hours), quantities +9,057, weather 0 | prices 0, quantities +13 (DE +4, NO_2 +9), weather 0 |
+| Revised values | 669 (quantities) | 17 (DE quantities) |
+| Status | `warning`, exit 0 | `warning`, exit 0 |
+
+Run 2 is not strictly "nothing changed" because the source kept publishing: the 13 new rows are quarter-hours that appeared between the two runs, and the 17 values are DE actuals that ENTSO-E revised. Prices and weather were identical. After both runs, 0 of the 414,187 price rows, 6,150,456 quantity rows and 6,207,840 weather rows older than the earliest window start had been touched (loaded_at unchanged). Freshness after both runs: 34 ok, 3 absent, 3 behind. The 3 behind are DK_1 actual generation B16, B18 and B19: the ENTSO-E answer itself ends at 2026-11-04 07:45 UTC, so this is a source lag (about 41 hours behind the threshold on 6 Nov), not a loader gap. A retried read timeout in run 2 (one attempt, 2.9 s backoff) did not affect the result.

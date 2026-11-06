@@ -33,6 +33,19 @@ global:
   weather:
     model: era5
     lag_days: 6
+  # Incremental update run (python -m pipelines.orchestration.run_incremental). Each run re-fetches from
+  # (latest loaded - look-back) so a short outage or a late correction heals itself. A gap older than the
+  # look-back is NOT healed automatically: it shows as 'behind' in the freshness report and is fixed with
+  # the manual loaders. A run lock older than stale_lock_hours is reported and cleared.
+  # freshness: when a series counts as 'behind' (day-ahead data = prices and forecasts; actual = load and
+  # generation; weather = days behind its expected last hour).
+  incremental:
+    lookback_days: {prices: 3, quantities: 7, weather: 10}
+    stale_lock_hours: 2
+    freshness:
+      day_ahead_expected_after_utc_hour: 16
+      actual_max_lag_hours: 6
+      weather_max_lag_days: 1
   # Start of the last complete OPSD hour: OPSD is complete for hours whose start is <= this value.
   # Its final row (23:00 UTC) is only partly filled and has no prices.
   opsd_last_complete_utc: "2020-09-30T22:00:00Z"
