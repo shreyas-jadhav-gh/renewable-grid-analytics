@@ -183,3 +183,6 @@ cython_debug/
 data/
 # Run logs and the run lock of the incremental update (pipelines/orchestration)
 logs/
+
+# Pinned PostgreSQL JDBC driver for Spark (python -m pipelines.common.spark fetch-jdbc)
+jars/

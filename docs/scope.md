@@ -199,6 +199,8 @@ Full citations are in the Phase 1 deck (section 9).
 ## 12. Environment
 
 - Apache Spark (PySpark, local mode; needs Java), LightGBM, SHAP, scikit-learn
+- **Spark versions (set up 6 Nov 2026):** PySpark 4.1.4 with py4j 0.10.9.9, on Java 21 (Temurin 21.0.13) and Python 3.12.1. Spark 4.1 supports Java 17/21 and Python 3.10+; 4.3 (not used) needs Python 3.11+. PostgreSQL JDBC driver 42.7.14 (a pinned, checksummed jar in the git-ignored `jars/` folder, put on the classpath; no network access at run time). `pyarrow` is not installed and pandas 3 is outside PySpark's supported pandas range, so Spark is used only through its DataFrame/SQL API and JDBC; the EDA and the ML read from PostgreSQL with pandas. Spark runs in local mode with `local[4]`, 4 GB driver memory and UTC forced for the session and the JVM. The setup and the Windows problems found are in `CLAUDE.md`.
+- **Spark smoke test (`python -m pipelines.processing.spark_smoke`, 6 Nov 2026):** 11 of 11 checks pass. Hourly averages of DE_LU prices for October 2025 (744 hours, weighted by `resolution_minutes` per row) equal the same average in PostgreSQL exactly; the hour of day in Spark equals PostgreSQL's in UTC for every row; a `timestamptz` table created by our own DDL can be filled by Spark (append, or overwrite with `truncate=true`) with every instant identical after reading back. Sizing for the clean layer: all 3.32 M DE rows of `raw.entsoe_quantities` read in about 5 seconds with 8 JDBC partitions.
 
 - PostgreSQL 18.6 (the server version the code connects to; local), database `grid_analytics`, schemas `raw`, `clean`, `analytics`. The pipeline logs in as the dedicated `grid_pipeline` role, not as `postgres`.
 - Python virtual environment; packages pinned in `requirements.txt`

@@ -22,7 +22,12 @@ bidding zone, then use it to study how wind and solar relate to price level, vol
 - Python 3.12.1 with the venv in `.venv`
   - PowerShell: `.venv\Scripts\Activate.ps1`
   - Git Bash: `source .venv/Scripts/activate`
-- Java 21 (Temurin), `JAVA_HOME` set. PySpark 4.x needs Java 17/21/25 and Python 3.11+.
+- Java 21 (Temurin 21.0.13), `JAVA_HOME` set. **PySpark 4.1.4** (+ `py4j 0.10.9.9`, its only mandatory dependency), both pinned in
+  `requirements.txt`. Spark 4.1 runs on Java 17/21 and Python 3.10+ (the 4.3 line needs Python 3.11+, and adds Java 25).
+  Not installed on purpose: `pyarrow`, and pandas 3.0.6 is outside PySpark's supported range for its pandas features (it lists
+  pandas 2.2 to <3.0), so never use `toPandas()`, pandas UDFs or `createDataFrame(pandas_df)`; EDA and ML read from PostgreSQL
+  with pandas. PostgreSQL JDBC driver: `jars/postgresql-42.7.14.jar` (git-ignored; `python -m pipelines.common.spark fetch-jdbc`
+  downloads it once and checks Maven's SHA-1 and our pinned SHA-256).
 - PostgreSQL 18.6, Windows service `postgresql-x64-18`, database `grid_analytics`, `psql` on PATH.
 - Existing scripts: `pipelines/test_db_connection.py`, `pipelines/test_entsoe_api.py` (use the same `.env` variable names).
 - Existing notebooks: `notebooks/01_opsd_exploration.ipynb`, `notebooks/02_api_vs_opsd.ipynb`.
@@ -119,6 +124,37 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   - Set `PYSPARK_PYTHON` and `PYSPARK_DRIVER_PYTHON` to `sys.executable` in the session builder (Windows).
   - Keep `spark.driver.memory` modest (about 4g).
   - If Spark fails on Windows with a winutils / HADOOP_HOME error, stop and tell me before installing anything.
+  - Always start Spark with `pipelines.common.spark.get_spark()` and take JDBC settings from `jdbc_options("read" | "write")`
+    (fetchsize 10000; batchsize 10000 and `reWriteBatchedInserts=true`; the password never appears in any repr or log).
+    Clean-layer pattern, proved by `python -m pipelines.processing.spark_smoke`: our own SQL DDL with `timestamptz` columns,
+    Spark only writes rows (append after a scoped delete, or `mode("overwrite")` with `truncate=true`, which keeps the schema);
+    never let Spark create the table (it would make `timestamp` without time zone).
+  - Spark tests start a JVM, so they are marked `spark` and skipped by default (`pytest.ini`): run them with
+    `python -m pytest -m spark`.
+  - **Windows problems met on 6 Nov 2026 and their fixes** (nothing had to be installed; no winutils):
+    1. `JAVA_GATEWAY_EXITED` / "No FileSystem for scheme C" when the JDBC jar is given as `spark.jars=C:/...`: Hadoop reads the
+       drive letter as a URI scheme. Even as a `file:///` URI it then fails with "HADOOP_HOME and hadoop.home.dir are unset",
+       because Spark copies the jar into the executor directory and `chmod`s it through `winutils.exe`. Fix: put the jar on the
+       classpath with `spark.driver.extraClassPath` and `spark.executor.extraClassPath` (local mode: the driver is the executor).
+       Do not use `spark.jars` (proved to fail); `spark.jars.packages`, `addFile` and `--py-files` were not tried, but they go
+       through the same fetch step, so ask first.
+    2. `WARN Shell: Did not find winutils.exe ... HADOOP_HOME and hadoop.home.dir are unset` and `WARN NativeCodeLoader: Unable to
+       load native-hadoop library`: harmless warnings at every start, left visible on purpose. They are only fatal on the file-copy
+       paths of problem 1. Writing Spark files to local disk (for example parquet) was NOT tested; if it fails with a winutils
+       error, stop and ask before installing winutils.
+    3. `WARN SparkConf: spark.local.dir will be overridden by the value set by the cluster manager`: a harmless note; the setting is
+       honoured (`data/spark_tmp/`, git-ignored). A "suspicious URI" warning for `C:/...` is avoided by passing the native path.
+    4. Each session leaves empty `spark-*` directories behind (0 to 4 KB) in `data/spark_tmp/` and `%TEMP%`; Windows does not remove
+       them at exit. Harmless; delete old ones now and then.
+    5. `SUCCESS: The process with PID ... has been terminated.` lines at exit are `taskkill` output from PySpark's shutdown.
+    6. Console progress bars (`[Stage 45:>`) fill log files: `spark.ui.showConsoleProgress=false`.
+    7. `collect()` returns timestamps as naive datetimes in the PYTHON process's local zone (IST here), not UTC. We avoid it by
+       design: compare instants as epoch seconds (`CAST(ts AS BIGINT)`) or keep the work in Spark/SQL. Never compare collected datetimes.
+    8. `get_spark()` settings only apply when it starts the JVM; an existing session is returned unchanged (call `spark.stop()` first).
+  - Smoke test result, 6 Nov 2026 (all 11 checks pass, 19 s end to end, Spark start-up 4.7 s): DE_LU October 2025 is 2,976
+    quarter-hour rows (all `resolution_minutes` = 15); the 744 hourly averages equal the SQL answer exactly (max difference 0.0);
+    `hour()` equals `EXTRACT(hour)` on all 2,976 rows; the timestamptz append/read-back/truncate-overwrite round trip is lossless;
+    all 3,323,327 DE rows of `raw.entsoe_quantities` are read with 8 partitions in about 4.7 s (about 710,000 rows/s; count-only 1.2 s).
 - Incremental updates: `python -m pipelines.orchestration.run_incremental [--components prices,quantities,weather] [--zone Z] [--dry-run]`
   (every zone with `api: true`). Window per source, UTC half-open, start = day of (latest loaded - look-back): prices -3 days to
   the end of tomorrow; actuals -7 days to now; day-ahead forecasts -7 days to the end of tomorrow; weather -10 days to its own
