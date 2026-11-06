@@ -172,6 +172,23 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   run 2 (4 min later) added 0 price/weather rows and 13 quantity rows the source had just published, 17 revised values.
   Freshness: 34 ok, 3 absent (known), 3 behind: DK_1 actual generation B16/B18/B19 stops at 2026-11-04 07:45 UTC in the
   ENTSO-E answer itself (source lag, about 41 h at the time).
+- Clean layer, part A: `python -m pipelines.processing.clean_zone_hourly [--allow-shrink]` builds `clean.zone_hourly` (one row per zone and
+  hour, `timestamptz`, 16 `*_filled` flags; columns and rules in `docs/data_dictionary.md` section 11; DDL `sql/008`; per-zone `clean`
+  block with `solar_types`/`wind_types` and `global.clean.max_fill_hours` in `config/zones.yaml`; NO_2 B18 ignored on purpose). Spark reads raw over
+  JDBC, writes `clean.zone_hourly_staging` (TRUNCATE, append), then ONE transaction does DELETE + INSERT...SELECT into the final table, then
+  `VACUUM (ANALYZE)` outside it. Full rebuild every time (not wired into the hourly run yet). Locking: it takes the SAME lock file as
+  `run_incremental` (waits up to 15 min, then exit 3 with a clear message; the hourly Task Scheduler run is at :26) plus PG advisory lock
+  80000008 for staging. Shrink guard: the swap is refused (exit 5) if any zone would have fewer rows than now, or staging is empty; `--allow-shrink`
+  overrides the first only. Hourly rules are in `pipelines/processing/hourly_rules.py`; Spark rule tests: `python -m pytest -m spark` (about 4.5 min).
+  Check afterwards (read-only): `python -m pipelines.quality.clean_zone_hourly_verification` (known answers, leading/interior/trailing NULLs, filled counts).
+  Runtime 6 Nov 2026, full rebuild: 106.7 s (lock wait 0, Spark start and plan 7.1 s, build + staging write 91.6 s, swap 6.3 s, VACUUM ANALYZE 0.9 s);
+  465,955 rows.
+  **pgjdbc write deadlock (found 6 Nov 2026):** with the shared write defaults (`batchsize=10000`, `reWriteBatchedInserts=true`) the staging write
+  of this wide table (38 columns) hung twice: the client blocked in `executeBatch`/`sendParse` on the socket while the PostgreSQL backends
+  waited in `ClientWrite` (each side waiting for the other to read; about 207,790 of 465,955 rows were committed, then nothing moved). Synthetic data
+  of the same shape did NOT reproduce it, so the exact trigger is unproven. A diagnostic on the real frame hung again with the default settings. Fix in
+  `clean_zone_hourly.py` (`STAGING_WRITE_OVERRIDES`): `batchsize=1000`, `reWriteBatchedInserts=false` for this write only; two full builds
+  then ran cleanly. `jdbc_options("write")` keeps the old defaults for narrow tables (the smoke test used them fine); re-test before using them on a wide one.
 - Database: create a dedicated login role for the pipeline (password in `.env`); do not use `postgres` in pipeline code.
 - Orchestration: Apache Airflow is the target, but it does not run natively on Windows (needs WSL2 or Docker).
   Fallback: a scheduled Python script via Windows Task Scheduler. Do not install Airflow without asking.

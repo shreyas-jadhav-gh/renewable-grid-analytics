@@ -120,3 +120,69 @@ def test_pid_alive_is_true_for_this_process_and_false_for_a_finished_one() -> No
 @pytest.mark.parametrize("bad", [0, -5])
 def test_pid_alive_rejects_nonsense_pids(bad: int) -> None:
     assert not pid_alive(bad)
+
+
+# ---------- waiting for the lock ----------
+
+from pipelines.orchestration.lock import LockWaitTimeout, acquire_waiting  # noqa: E402
+
+
+class FakeTime:
+    """A fake clock: sleeping advances it, and a hook can run at a chosen time (for example to release the lock)."""
+
+    def __init__(self) -> None:
+        self.now, self.sleeps, self.at = 0.0, [], {}
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+        for when in [t for t in self.at if t <= self.now]:
+            self.at.pop(when)()
+
+
+def test_waiting_takes_the_lock_at_once_when_it_is_free(tmp_path: Path) -> None:
+    ft, lock = FakeTime(), make(tmp_path / "run.lock")
+    acquire_waiting(lock, timedelta(minutes=15), sleep=ft.sleep, clock=ft.clock)
+    assert ft.sleeps == [] and read_lock(tmp_path / "run.lock").pid == os.getpid()
+    lock.release()
+
+
+def test_waiting_picks_the_lock_up_when_the_holder_finishes(tmp_path: Path) -> None:
+    path = tmp_path / "run.lock"
+    write_lock(path, 4242, T0 - timedelta(minutes=1))
+    ft = FakeTime()
+    ft.at[90.0] = path.unlink  # the other run ends after 90 seconds
+    lock = make(path)
+    acquire_waiting(lock, timedelta(minutes=15), poll_seconds=30, sleep=ft.sleep, clock=ft.clock)
+    assert ft.sleeps == [30, 30, 30] and read_lock(path).pid == os.getpid()
+    lock.release()
+
+
+def test_waiting_gives_up_after_the_limit_with_a_clear_message(tmp_path: Path) -> None:
+    path = tmp_path / "run.lock"
+    write_lock(path, 4242, T0 - timedelta(minutes=1))
+    ft = FakeTime()
+    with pytest.raises(LockWaitTimeout, match=r"Gave up after 15 min: another run is active: pid 4242"):
+        acquire_waiting(make(path), timedelta(minutes=15), poll_seconds=60, sleep=ft.sleep, clock=ft.clock)
+    assert ft.now == 900.0 and read_lock(path).pid == 4242  # waited the full 15 minutes; the other lock is untouched
+
+
+def test_waiting_never_sleeps_past_the_deadline(tmp_path: Path) -> None:
+    path = tmp_path / "run.lock"
+    write_lock(path, 4242, T0)
+    ft = FakeTime()
+    with pytest.raises(LockWaitTimeout):
+        acquire_waiting(make(path), timedelta(seconds=100), poll_seconds=60, sleep=ft.sleep, clock=ft.clock)
+    assert ft.sleeps == [60, 40]
+
+
+def test_waiting_clears_a_stale_lock_instead_of_waiting_for_it(tmp_path: Path) -> None:
+    path = tmp_path / "run.lock"
+    write_lock(path, 4242, T0 - timedelta(hours=3))
+    ft, lock = FakeTime(), make(path)
+    acquire_waiting(lock, timedelta(minutes=15), sleep=ft.sleep, clock=ft.clock)
+    assert ft.sleeps == [] and "stale lock cleared" in lock.notes[0]
+    lock.release()

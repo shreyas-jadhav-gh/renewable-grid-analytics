@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -146,3 +147,36 @@ class RunLock:
 
     def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
         self.release()
+
+
+class LockWaitTimeout(Exception):
+    """The lock stayed held for the whole waiting time."""
+
+
+def acquire_waiting(
+    lock: RunLock,
+    max_wait: timedelta,
+    poll_seconds: float = 30.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """Take the lock, waiting for the current holder to finish for at most `max_wait`; then raise LockWaitTimeout.
+
+    Why: the hourly incremental run holds this lock for a few minutes. A job that needs a consistent view of
+    the raw tables (the clean build) waits for it instead of failing, but not forever: a hung holder must
+    become a clear error. Stale locks are still cleared by RunLock.acquire itself.
+    """
+    deadline = clock() + max_wait.total_seconds()
+    announced = False
+    while True:
+        try:
+            lock.acquire()
+            return
+        except LockHeldError as exc:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise LockWaitTimeout(f"Gave up after {max_wait.total_seconds() / 60:.0f} min: {exc}") from exc
+            if not announced:
+                logger.info("Waiting up to %.0f min for the run that holds the lock (%s)", max_wait.total_seconds() / 60, exc)
+                announced = True
+            sleep(min(poll_seconds, remaining))

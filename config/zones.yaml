@@ -25,8 +25,19 @@
 # - `weather_points` (optional per zone): list of {point_id, name, lat, lon}, the proxy locations whose
 #   Open-Meteo weather stands in for the zone (3 per zone). point_id is lowercase and unique within the
 #   zone; a zone without the key (GB_GBN) gets no weather. Zone averages are built later, in the clean layer.
+# - `clean` (per zone, required when the zone is loaded from the API): which ENTSO-E production types the clean
+#   layer (clean.zone_hourly) uses. `solar_types` sums to solar; `wind_types` sums to total wind, and each type
+#   also fills its own column (B19 = wind onshore, B18 = wind offshore). Total wind of an hour is missing if any
+#   listed type is missing for that hour, so list ONLY the types a zone really has. An empty list means "this zone
+#   has no such series" (the column stays empty). A zone without a `clean` block (GB_GBN) takes solar and total
+#   wind from its OPSD columns, and has no onshore/offshore split.
 
 global:
+  # Clean layer (python -m pipelines.processing.clean_zone_hourly). max_fill_hours: an INTERIOR gap (empty hours
+  # with a value on both sides) of at most this many hours is linearly interpolated and flagged `<column>_filled`;
+  # a longer gap stays empty, and leading or trailing empty hours are never filled.
+  clean:
+    max_fill_hours: 2
   # Open-Meteo Historical Weather API. ONE model for the whole period, so the series is consistent
   # ("best match" mixes in ECMWF IFS from 2017). lag_days: the default end of a weather load is
   # today - lag_days (UTC); ERA5 is published about 5 days late, the sixth day is a safety margin.
@@ -86,6 +97,7 @@ zones:
         # The loader drops sequence 2 only if every dropped value is within 0.005 EUR/MWh of the kept
         # series at the same timestamp and every dropped timestamp exists there; otherwise the chunk fails.
         ignore_sequences: [2]
+    clean: {solar_types: [B16], wind_types: [B18, B19]}
     weather_points:
       - {point_id: esbjerg, name: Esbjerg, lat: 55.47, lon: 8.45}
       - {point_id: aarhus, name: Aarhus, lat: 56.16, lon: 10.21}
@@ -123,6 +135,7 @@ zones:
         # Optional on any area: `sequence: N` is sent as the classificationSequence filter. An area
         # without it sends no filter, and the loader fails a chunk whose answer has several sequences.
         sequence: 1
+    clean: {solar_types: [B16], wind_types: [B18, B19]}
     weather_points:
       - {point_id: husum, name: Husum, lat: 54.48, lon: 9.05}
       - {point_id: kassel, name: Kassel, lat: 51.32, lon: 9.50}
@@ -153,6 +166,8 @@ zones:
       - area: IT_NORD
         start: "2015-01-01T00:00:00Z"
         end: null
+    # IT_NORD has no wind offshore series (no B18 rows exist) and its onshore wind is negligible.
+    clean: {solar_types: [B16], wind_types: [B19]}
     weather_points:
       - {point_id: turin, name: Turin, lat: 45.07, lon: 7.69}
       - {point_id: milan, name: Milan, lat: 45.46, lon: 9.19}
@@ -172,6 +187,10 @@ zones:
       - area: NO_2
         start: "2015-01-01T00:00:00Z"
         end: null
+    # NO_2: no solar series exists (no B16 rows). Wind is ONSHORE only: B18 is left out ON PURPOSE. ENTSO-E lists a
+    # B18 series for NO_2 only from 2025-08-25 and it holds zeros (checked 2026-10-14), so adding it would make total
+    # wind missing for every hour before that date.
+    clean: {solar_types: [], wind_types: [B19]}
     weather_points:
       - {point_id: stavanger, name: Stavanger, lat: 58.97, lon: 5.73}
       - {point_id: kristiansand, name: Kristiansand, lat: 58.15, lon: 8.00}

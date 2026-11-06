@@ -394,3 +394,71 @@ def test_the_incremental_block_is_required(tmp_path: Path) -> None:
     f.write_text(text[:start] + text[end:], encoding="utf-8")
     with pytest.raises(ValueError, match="global.incremental"):
         load_zones(f)
+
+
+# ---------- clean layer settings ----------
+
+
+def test_clean_settings_and_zone_blocks_are_read() -> None:
+    cfg = load_zones()
+    assert cfg.global_.clean.max_fill_hours == 2
+    got = {z.id: (z.clean.solar_types, z.clean.wind_types) if z.clean else None for z in cfg.zones}
+    assert got == {
+        "DK_1": (("B16",), ("B18", "B19")),
+        "DE": (("B16",), ("B18", "B19")),
+        "IT_NORD": (("B16",), ("B19",)),
+        "NO_2": ((), ("B19",)),  # no solar series; B18 left out on purpose (zeros from 2025-08)
+        "GB_GBN": None,
+    }
+
+
+def test_no2_comment_explains_why_b18_is_left_out() -> None:
+    text = Path("config/zones.yaml").read_text(encoding="utf-8")
+    assert "B18 is left out ON PURPOSE" in text
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "match"),
+    [
+        ("    max_fill_hours: 2\n", "    max_fill_hours: -1\n", "max_fill_hours"),
+        ("    max_fill_hours: 2\n", "    max_fill_hours: '2'\n", "max_fill_hours"),
+        ("    max_fill_hours: 2\n", "    max_fill_hours: 2\n    extra: 1\n", "exactly the keys"),
+        ("clean: {solar_types: [B16], wind_types: [B19]}", "clean: {solar_types: [B16], wind_types: [B19, B19]}", "twice"),
+        ("clean: {solar_types: [B16], wind_types: [B19]}", "clean: {solar_types: [B16], wind_types: [B99]}", "not allowed"),
+        ("clean: {solar_types: [B16], wind_types: [B19]}", "clean: {solar_types: [B19], wind_types: [B19]}", "not allowed"),
+        ("clean: {solar_types: [B16], wind_types: [B19]}", "clean: {solar_types: [B16]}", "exactly the keys"),
+        ("clean: {solar_types: [B16], wind_types: [B19]}", "clean: {solar_types: B16, wind_types: [B19]}", "must be a list"),
+    ],
+    ids=["negative-fill", "string-fill", "extra-global-key", "repeated-type", "unknown-wind-type", "wind-type-as-solar", "missing-key", "bare-string"],
+)
+def test_bad_clean_settings_are_rejected(tmp_path: Path, old: str, new: str, match: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with(old, new), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_zones(f)
+
+
+def test_a_clean_type_the_zone_does_not_request_is_rejected(tmp_path: Path) -> None:
+    text = Path("config/zones.yaml").read_text(encoding="utf-8")
+    start = text.index("  - id: IT_NORD")
+    cut = text.index("    psr_types: [B16, B18, B19]", start)
+    broken = text[:cut] + "    psr_types: [B16]" + text[cut + len("    psr_types: [B16, B18, B19]"):]
+    f = tmp_path / "zones.yaml"
+    f.write_text(broken, encoding="utf-8")
+    with pytest.raises(ValueError, match="not in the zone's psr_types"):
+        load_zones(f)
+
+
+def test_the_clean_block_is_required_for_api_zones_but_not_for_gb(tmp_path: Path) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("    clean: {solar_types: [B16], wind_types: [B18, B19]}\n", ""), encoding="utf-8")
+    with pytest.raises(ValueError, match="clean block .* is required"):
+        load_zones(f)
+    assert load_zones().zone("GB_GBN").clean is None
+
+
+def test_the_global_clean_block_is_required(tmp_path: Path) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("  clean:\n    max_fill_hours: 2\n", ""), encoding="utf-8")
+    with pytest.raises(ValueError, match="global.clean"):
+        load_zones(f)

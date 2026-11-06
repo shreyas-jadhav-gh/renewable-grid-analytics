@@ -255,6 +255,45 @@ def _parse_incremental(value: Any) -> IncrementalConfig:
     )
 
 
+SOLAR_TYPES = ("B16",)  # production types that count as solar in the clean layer
+WIND_TYPES = ("B18", "B19")  # B19 = wind onshore, B18 = wind offshore
+
+
+def _parse_zone_clean(zone_id: str, value: Any, psr_types: tuple[str, ...], api: bool) -> ZoneClean | None:
+    """Read the per-zone `clean` block: which production types make up solar and wind in the clean layer.
+
+    Why strict: this decides which series are summed into total wind. A typo or a type the zone does not
+    request would silently drop (or invent) a part of the total. Required for zones loaded from the API;
+    a zone without it (GB_GBN) takes its solar and total wind from OPSD.
+    """
+    if value is None:
+        if api:
+            raise ValueError(f"Zone {zone_id}: the clean block (solar_types, wind_types) is required for zones loaded from the API")
+        return None
+    value = _exact_keys(f"Zone {zone_id}: clean", value, {"solar_types", "wind_types"})
+    parsed: dict[str, tuple[str, ...]] = {}
+    for key, allowed in (("solar_types", SOLAR_TYPES), ("wind_types", WIND_TYPES)):
+        items = value[key]
+        if not isinstance(items, list):
+            raise ValueError(f"Zone {zone_id}: clean.{key} must be a list (empty for 'none'), got {items!r}")
+        unknown = [t for t in items if t not in allowed]
+        if unknown:
+            raise ValueError(f"Zone {zone_id}: clean.{key} {unknown} not allowed; allowed: {list(allowed)}")
+        if len(set(items)) != len(items):
+            raise ValueError(f"Zone {zone_id}: clean.{key} lists a type twice: {items!r}")
+        missing = [t for t in items if t not in psr_types]
+        if missing:
+            raise ValueError(f"Zone {zone_id}: clean.{key} {missing} is not in the zone's psr_types {list(psr_types)}")
+        parsed[key] = tuple(items)
+    return ZoneClean(solar_types=parsed["solar_types"], wind_types=parsed["wind_types"])
+
+
+def _parse_clean_settings(value: Any) -> CleanConfig:
+    """Read `global.clean`: the longest interior gap (in hours) that may be interpolated."""
+    top = _exact_keys("global.clean", value, {"max_fill_hours"})
+    return CleanConfig(max_fill_hours=_whole_number("global.clean.max_fill_hours", top["max_fill_hours"], 0, 24))
+
+
 def _parse_windows(zone_id: str, items: list[dict[str, Any]], key: str, allow_sequence: bool) -> tuple[AreaWindow, ...]:
     """Parse a list of area windows; `quantities_areas` may not carry auction-sequence settings."""
     windows = []
@@ -314,6 +353,21 @@ class WeatherPoint:
 
 
 @dataclass(frozen=True)
+class ZoneClean:
+    """Which production types the clean layer sums for a zone (see _parse_zone_clean)."""
+
+    solar_types: tuple[str, ...]  # [] = the zone has no solar series
+    wind_types: tuple[str, ...]  # B19 -> wind onshore, B18 -> wind offshore; total wind sums exactly these
+
+
+@dataclass(frozen=True)
+class CleanConfig:
+    """Settings shared by all zones for the clean layer."""
+
+    max_fill_hours: int = 2  # an interior gap up to this long is interpolated and flagged; longer stays empty
+
+
+@dataclass(frozen=True)
 class Zone:
     """One bidding zone: its OPSD columns per measure, ENTSO-E areas and overall date range."""
 
@@ -328,6 +382,7 @@ class Zone:
     quantities_areas: tuple[AreaWindow, ...] = ()  # areas for load/generation/forecasts; empty = use entsoe_areas
     consumption_exceptions: tuple[ConsumptionException, ...] = ()  # narrow ranges where the consumption guard is relaxed
     weather_points: tuple[WeatherPoint, ...] = ()  # proxy locations for Open-Meteo; empty = no weather for this zone
+    clean: ZoneClean | None = None  # solar / wind production types for the clean layer; None = take OPSD totals (GB_GBN)
 
     @property
     def quantity_windows(self) -> tuple[AreaWindow, ...]:
@@ -362,6 +417,7 @@ class GlobalConfig:
     weather_model: str = "era5"  # the ONE Open-Meteo model for the whole period (no 'best match' mixing)
     weather_lag_days: int = 6  # default weather end = today - this many days (ERA5 is ~5 days behind)
     incremental: IncrementalConfig = IncrementalConfig()
+    clean: CleanConfig = CleanConfig()
 
 
 @dataclass(frozen=True)
@@ -398,6 +454,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
         weather_model=weather_model,
         weather_lag_days=weather_lag_days,
         incremental=_parse_incremental(g.get("incremental")),
+        clean=_parse_clean_settings(g.get("clean")),
     )
 
     zones = tuple(
@@ -413,6 +470,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
             quantities_areas=_parse_windows(z["id"], z.get("quantities_areas") or [], "quantities_areas", allow_sequence=False),
             consumption_exceptions=_parse_consumption_exceptions(z["id"], z.get("consumption_exceptions"), _parse_psr_types(z["id"], z.get("psr_types"))),
             weather_points=_parse_weather_points(z["id"], z.get("weather_points")),
+            clean=_parse_zone_clean(z["id"], z.get("clean"), _parse_psr_types(z["id"], z.get("psr_types")), _parse_api_flag(z["id"], z.get("api"))),
         )
         for z in raw["zones"]
     )

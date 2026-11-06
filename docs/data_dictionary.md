@@ -274,3 +274,31 @@ Written by `python -m pipelines.orchestration.run_incremental` (see `docs/scope.
 | Status | `warning`, exit 0 | `warning`, exit 0 |
 
 Run 2 is not strictly "nothing changed" because the source kept publishing: the 13 new rows are quarter-hours that appeared between the two runs, and the 17 values are DE actuals that ENTSO-E revised. Prices and weather were identical. After both runs, 0 of the 414,187 price rows, 6,150,456 quantity rows and 6,207,840 weather rows older than the earliest window start had been touched (loaded_at unchanged). Freshness after both runs: 34 ok, 3 absent, 3 behind. The 3 behind are DK_1 actual generation B16, B18 and B19: the ENTSO-E answer itself ends at 2026-11-04 07:45 UTC, so this is a source lag (about 41 hours behind the threshold on 6 Nov), not a loader gap. A retried read timeout in run 2 (one attempt, 2.9 s backoff) did not affect the result.
+
+## 11. Clean layer, part A: `clean.zone_hourly`
+
+One row per (`zone_id`, `utc_timestamp`) for every zone including GB_GBN; `utc_timestamp` is `timestamptz`, the start of the hour (UTC). The timeline runs from the zone start (2015-01-01 00:00) to the newest hour any raw series has (GB_GBN to 2020-09-30 22:00). Built by `python -m pipelines.processing.clean_zone_hourly` (Spark; DDL `sql/008`). Quality rules and anomaly flags come in part B; nothing is flagged or removed here. A missing value is NULL (never zero).
+
+| Column | Unit | Meaning |
+|---|---|---|
+| `price_eur_mwh` | EUR/MWh | Day-ahead price. OPSD before `global.api_from`, ENTSO-E API from then; DE from the API for the whole period |
+| `price_source` | text | `OPSD` or `API`; follows the configured windows, never NULL |
+| `price_area` | text | Bidding zone of the price (`DE_AT_LU` until 2018-09-30 21:00 UTC, `DE_LU` from 22:00, otherwise the zone id); never NULL |
+| `price_mtu_minutes` | min | Original resolution of the price rows behind the hour (15 or 60; the smallest if an hour mixes); NULL if there is no price or it was filled |
+| `load_actual_mw`, `load_forecast_da_mw` | MW | Load, actual and day-ahead forecast |
+| `solar_actual_mw`, `solar_forecast_da_mw` | MW | Solar (B16 types listed in the zone's `clean.solar_types`) |
+| `wind_onshore_*_mw`, `wind_offshore_*_mw`, `wind_total_*_mw` | MW | `*` = `actual` or `forecast_da`. Total = onshore + offshore of the zone's configured `wind_types`, computed AFTER gap filling; missing type means missing total. GB_GBN total comes straight from OPSD |
+| `temperature_2m_c`, `wind_speed_100m_ms`, `shortwave_radiation_wm2`, `cloud_cover_pct`, `precipitation_mm` | see section 8.3 | Zone mean of the 3 weather points (all 3 required). GB_GBN has none |
+| `<value column>_filled` (16 columns) | boolean | True if that value was linearly interpolated (gap of at most `global.clean.max_fill_hours` = 2); `wind_total_*_filled` is true if a part was filled and the total has a value. Never true on a NULL |
+| `built_at` | timestamptz | When the row was built |
+
+Rules in short:
+- **Hourly mean:** weighted by `resolution_minutes`; an hour counts only if its slot minutes add up to 60, else it is missing. More than one series on a slot, or more than 60 minutes in an hour, fails the build.
+- **Weather alignment** (section 8.4): `shortwave_radiation` and `precipitation` take the raw value at T+1h (they describe the hour before their stamp); `temperature_2m`, `wind_speed_100m`, `cloud_cover` are the mean of the raw values at T and T+1h.
+- **Gaps:** only gaps inside a series of at most 2 hours are filled and flagged; longer gaps stay NULL. NO_2 B18 (offshore) is ignored on purpose (zeros from 2025-08-25, see `config/zones.yaml`).
+- **Three kinds of NULL**: leading (before the series starts, for example DE price 2015-01-01..04 = 95 h), interior (a real gap), trailing (not yet published, for example the newest 24 h of prices or 168 h of weather).
+
+### 11.1 Verification (6 Nov 2026, `python -m pipelines.quality.clean_zone_hourly_verification`)
+
+Row counts equal the expected hours: DK_1, DE, IT_NORD, NO_2 103,895 each; GB_GBN 50,399. Known answers: 2019-07-15 10:00 UTC DK_1 price 39.02, load 2,505.29, total wind 793.33; IT_NORD solar 928; DE price 2015-01-01 00:00..2015-01-04 22:00 NULL and unfilled (95 h); DE price at 2018-09-30 22:00 present with area DE_LU; DE October 2025 hourly prices equal the SQL average of the raw quarter-hours (max difference 6e-14 over 744 h); DE shortwave at 2019-07-15 10:00 (510.67 W/m2) equals the mean of the 3 raw values at 11:00. NULL counts per column, split into leading, interior and trailing, and the filled counts, are printed by the same command. A first build flagged 2 DK_1 forecast totals (2025-04-08 22:00, 23:00) as filled while NULL; fixed and covered by a test.
+
