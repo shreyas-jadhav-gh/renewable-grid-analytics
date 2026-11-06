@@ -78,6 +78,9 @@ Statistics are over the whole file, 2015 to September 2020.
 | Series end at different hours | Most end at 22:00 UTC; some load and wind series run to 23:00; solar series end between 15:00 and 17:00 | Prices: pull the API from 1 Sep 2020 and let it take precedence in the overlap. Load, generation and forecasts: the API covers the whole range from 2015, and OPSD only validates it |
 | Germany price split | Austria price ends 2018-10-02 21:00 UTC; Germany-Luxembourg starts 2018-09-30 23:00 UTC; the API shows the joint zone `DE_AT_LU` ending at 21:00 UTC and `DE_LU` starting at 22:00 UTC on 30 Sep 2018 | Use the API for the German price over the whole period, described as a two-zone series |
 | OPSD Austria price differs from the joint-zone price | All values in `AT_price_day_ahead` are whole numbers; the mean absolute difference from the API joint-zone price was about 6.4 EUR/MWh over 46 hours | Do not use the OPSD Austrian column as a German price |
+| DK_1 load is 0.0 MW for two hours | API `load_actual` is exactly 0.0 on 2019-05-01 15:00 and 16:00 UTC; OPSD has interpolated values there (see section 6.1, DK_1 row) | Kept as published; flagged `load_not_positive` (error) in `clean.quality_flags` |
+| GB_GBN price placeholders | One hour at exactly 999 (2016-09-15 18:00 UTC, next to a genuine 960 on 2016-09-19) and two 24-hour runs of exactly 0.0 (2015-01-10 23:00 to 2015-01-11 22:00 and 2015-01-14 23:00 to 2015-01-15 22:00 UTC); currency unconfirmed | Kept as published; flagged `price_placeholder` and `price_zero_run` (warning) |
+| DK_1 solar stuck at 284.59 MW | 26 hours in a row at exactly 284.59 MW in daylight, 2020-06-02 09:00 to 2020-06-03 10:00 UTC | Kept; flagged `stuck_value` (warning) |
 | One-hour gap at the zone boundary | `DE_LU_price_day_ahead` is empty at 22:00 UTC on 30 Sep 2018 while the API has a value | Fill from the API |
 | No German day-ahead price for 1 to 4 January 2015 | ENTSO-E day-ahead prices for `DE_AT_LU` start at 2015-01-04 23:00 UTC, so 95 hours (2015-01-01 00:00 to 2015-01-04 22:00 UTC) have no value. The January 2015 request returned data from that point on, so this is a source gap, not a loader gap | Leave empty and flag in the quality report; it is longer than the 2-hour fill limit, so no interpolation |
 | Luxembourg and Austria in German quantities | OPSD `DE_` load, wind and solar exclude Luxembourg. API `DE_LU` includes it (load +1.0% in September 2020, 399 to 720 MW); `DE_AT_LU` includes Austria (load +13%, onshore wind forecast +23% on 2016-06-15). The API area `DE` (Germany only) equals the sum of the four control areas exactly | All German quantities (actual and forecast) are loaded from `DE` for the whole range, set in `config/zones.yaml` (`quantities_areas`); prices keep `DE_AT_LU` / `DE_LU` |
@@ -120,7 +123,7 @@ The cause of the German differences is not found.
 
 | Zone | Result |
 |---|---|
-| DK_1 | Load, wind and solar match every year (ratios 0.9998 to 1.0000, within 1 MW in 100% of hours to rounding). A few single hours differ more (largest: 1,714 MW, load 2019) |
+| DK_1 | Load, wind and solar match every year (ratios 0.9998 to 1.0000, within 1 MW in 100% of hours to rounding). A few single hours differ more (largest: 1,714 MW, load 2019). The largest is DK_1 load on 2019-05-01 15:00 UTC: the API holds 0.0 MW there (and at 16:00), OPSD holds 1,714.11 and 1,702.10 MW, which lie on the straight line between 1,726.12 (14:00) and 1,690.09 (17:00), a constant step of 12.01 MW, so OPSD interpolated the two hours. We keep the API's 0.0 (nothing is spliced) and the quality rule `load_not_positive` flags both hours as errors (section 12) |
 | NO_2 wind | Matches every year (within 1 MW in at least 99.9% of hours) |
 | NO_2 load | Within 0.3%: ratio 0.9970 in 2015 (a few large single-hour differences, max 5,881 MW), 0.9998 to 1.0000 in every other year |
 | IT_NORD 2015-2019 | Load, solar and wind match (ratios 0.9996 to 1.0001; within 1 MW in at least 99.9% of hours; wind max difference 4 MW) |
@@ -302,3 +305,92 @@ Rules in short:
 
 Row counts equal the expected hours: DK_1, DE, IT_NORD, NO_2 103,895 each; GB_GBN 50,399. Known answers: 2019-07-15 10:00 UTC DK_1 price 39.02, load 2,505.29, total wind 793.33; IT_NORD solar 928; DE price 2015-01-01 00:00..2015-01-04 22:00 NULL and unfilled (95 h); DE price at 2018-09-30 22:00 present with area DE_LU; DE October 2025 hourly prices equal the SQL average of the raw quarter-hours (max difference 6e-14 over 744 h); DE shortwave at 2019-07-15 10:00 (510.67 W/m2) equals the mean of the 3 raw values at 11:00. NULL counts per column, split into leading, interior and trailing, and the filled counts, are printed by the same command. A first build flagged 2 DK_1 forecast totals (2025-04-08 22:00, 23:00) as filled while NULL; fixed and covered by a test.
 
+
+## 12. Quality layer, part B: `clean.quality_flags`, `clean.anomaly_scores` and the quality report
+
+Built by `python -m pipelines.quality.run_quality` (rules in Spark, Isolation Forest in scikit-learn, DDL `sql/009`). It reads `clean.zone_hourly` and never changes or deletes anything in it (each run compares a row count, the newest `built_at` and an exact checksum before and after). Flags and scores are for a person to review. It takes the same run lock as the incremental update and the clean build (waits up to 15 minutes) and is not part of the hourly run yet. Every threshold is in `config/zones.yaml` under `global.quality` (and a zone's own `quality` block), read and validated by `pipelines/common/config.py`; the SHA-256 of the settings is stored with each run.
+
+### 12.1 Tables
+
+| Table | Key | Content |
+|---|---|---|
+| `clean.quality_flags` | zone, hour, column, rule | One row per flagged value: `severity` (`error` impossible, `warning` suspicious, `info` often a real event), `value`, a short `detail`, `built_at`. `timestamptz`. Replaced in full on each run (staging, then one transaction) |
+| `clean.anomaly_scores` | zone, hour | `anomaly_score` (higher = more unusual), `is_anomaly` (the highest 0.5 percent of the zone's scores), `model_version`. Only hours where every feature is present |
+| `ops.quality_runs` | run | Start and end, status, git commit and dirty flag, SHA-256 of the thresholds, model versions, seconds per stage, report file |
+| `ops.quality_report` | run, section, zone, column, rule, metric | The report in long form: `completeness` (present, filled, null_leading, null_interior, null_trailing), `rule_flags`, `severity_counts`, `anomalies`, `top_anomalies` (rank_01 to rank_10, score and a JSON of the values), `iforest_validation` |
+
+The readable report is `logs/quality_report_<UTC>.md` (git-ignored); the table and the file are built from the same rows.
+
+### 12.2 Rules and thresholds
+
+Thresholds were chosen from the distributions of the clean table on 6 Nov 2026, after looking at how many hours each candidate would flag.
+
+| Rule | Severity | What is flagged | Threshold |
+|---|---|---|---|
+| `negative_generation` | error | Solar or wind (actual or forecast) below 0 | none found |
+| `load_not_positive` | error | Load (actual or forecast) of 0 or less | none found except DK_1 2019-05-01 15:00 and 16:00 UTC |
+| `price_outside_limits` | error | Price outside the SDAC harmonised limits, both limits inclusive | -500 and +4000 EUR/MWh |
+| `price_placeholder` | warning | Price exactly equal to a placeholder | 999 |
+| `price_zero_run` | warning | Price exactly 0.0 for a run of hours (interpolated hours do not count) | 12 h |
+| `stuck_value` | warning | The same value for a run of hours; empty and interpolated hours break a run; zero is skipped for price, solar, wind; for solar and wind the value must exceed 1 percent of the zone's maximum | price 12 h, load 4 h, wind 6 h, solar 12 h; IT_NORD wind exempt |
+| `solar_at_night` | warning | Solar above 5 percent of its rolling 30-day maximum while radiation is 0 at T-1, T and T+1 | needs 168 h of history; not for GB_GBN (no weather) or NO_2 (no solar) |
+| `spike_mad` | info | Robust z = distance from the rolling median / (1.4826 x rolling MAD) above 10, centred 168 h window, and at least 20 EUR/MWh (price) or 10 percent of the zone median (load, total wind) away; interpolated hours never | price, load, total wind |
+| `forecast_gap` | info | Actual minus day-ahead forecast. Load: above 20 percent of the rolling 30-day mean. Wind and solar: above a percent of the rolling 30-day maximum actual (a capacity proxy) | DE 15, DK_1 30, IT_NORD solar 30, NO_2 wind 25; default 30; IT_NORD wind exempt |
+
+**Price limits, source.** ACER Decision 02/2026 of 4 February 2026, Annex I, Article 3: reference maximum clearing price +4000 EUR/MWh and reference minimum -500 EUR/MWh for SDAC; Article 4 lets them move (maximum +500 EUR/MWh, minimum -100 EUR/MWh, after a price passes 70 percent of the limit in at least two market time units on at least two days within 30 days; announced 21 days ahead). ACER Decision 01/2023 of 10 January 2023, recital 82, states that 4000 and -500 were the values then applied. Before the 2022 increase the maximum was 3000 (Decision 04/2017); the date of the increase was not confirmed from the primary texts. No price in the data exceeds 999, and the lowest price is exactly -500.00 (DE, 2023-07-02 12:00 UTC, a legal price), so one pair of limits is used for the whole period.
+
+**Forecast-gap thresholds are not comparable across zones.** The wind and solar thresholds were chosen per zone to flag about 1 percent of the zone's hours (0.4 to 1.4 percent), so the counts say nothing about which zone has the better forecasts.
+
+**Spike counts are approximate.** Spark computes the median and MAD with `percentile_approx`; the exploration used exact pandas rolling medians. The counts differ by a few hours (for example DK_1 price: 515 in the pipeline, 516 exact; GB_GBN 108 against 104).
+
+### 12.3 Isolation Forest
+
+One model per zone (scikit-learn 1.9.1, 200 trees, `random_state` 42, whole history), features standardised, only hours with every feature present are scored. Features: price as a robust z-score (price minus its centred 30-day median, divided by 1.4826 x the 30-day MAD, the MAD at least 5 EUR/MWh), load, total wind, solar (not NO_2: no solar series), and hour of day and weekday as sine/cosine pairs. `is_anomaly` marks the highest 0.5 percent of the zone's scores. A high score is an unusual combination of values, not an error: the top hours are real market events (for example DE on 1 May 2026, price -499 EUR/MWh with 46.7 GW of solar).
+
+**Price feature, alternatives tried** (exploration of 6 Nov 2026 with a scratch script, same settings). Share of each zone's top 0.5 percent anomalies that fall in 2021-22; hours in 2021-22 are 17 percent of all hours (GB_GBN has no data after 2020).
+
+| Zone | raw price | minus 30-day rolling median | minus monthly mean | robust z (used) |
+|---|---|---|---|---|
+| DE | 27 percent | 10 | 15 | 6 |
+| DK_1 | 10 | 1 | 1 | 0 |
+| IT_NORD | 20 | 2 | 3 | 1 |
+| NO_2 | 98 | 70 | 84 | 30 |
+
+With the raw price the forest mostly flags the gas crisis (real market behaviour, not a data problem); the robust z-score removes most of that. NO_2 stays high: its 2021-22 prices were extreme relative to the surrounding month.
+
+**Temporal features, tried and not adopted.** Added for price (robust z), load, total wind and (variant 1 only) solar: the absolute change from the previous hour and the rolling 6-hour standard deviation. The condition to adopt was no shift of the top anomalies towards dawn and dusk (hours where radiation at T-1, T, T+1 is neither all dark nor all light; 17 percent of all hours):
+
+| Variant | dawn/dusk share of top 0.5 percent: DE | DK_1 | IT_NORD | GB_GBN 999 hour: rank | DK_1 zero-load hours: in top 0.5 percent, best rank |
+|---|---|---|---|---|---|
+| base (used) | 1 percent | 2 | 0 | 617 | 0 of 2, 1,112 |
+| temporal, all four series | 17 | 13 | 11 | 8 | 1 of 2, 195 |
+| temporal, price/load/wind only | 24 | 28 | 16 | 36 | 2 of 2, 5 |
+
+The temporal variants do catch the two jump-type cases, which the rules already catch, but they lift dawn and dusk hours to or above their normal share, put daytime solar ramps at the top in DK_1 and IT_NORD, and make the night-solar cases rank worse. The base version was kept. The other known cases (GB_GBN zero runs, stuck and night solar) were in no variant among the top 0.5 percent.
+
+### 12.4 Validation against the rule flags and what it means
+
+Known cases = hours the rules flagged as error or warning. For each zone and rule, the report lists how many the forest ranks in its marked top share, top 10 and top 50 (run of 6 Nov 2026, 12:39 UTC):
+
+| Zone | Known case (rule) | Cases | Scorable | In marked share | In top 50 | Best rank | Median rank |
+|---|---|---|---|---|---|---|---|
+| DK_1 | `load_not_positive` | 2 | 2 | 0 | 0 | 1,112 | 2,042 |
+| DK_1 | `solar_at_night` | 31 | 31 | 0 | 0 | 16,721 | 40,665 |
+| DK_1 | `stuck_value` | 40 | 40 | 0 | 0 | 7,968 | 38,880 |
+| GB_GBN | `price_placeholder` | 1 | 1 | 0 | 0 | 617 | 617 |
+| GB_GBN | `price_zero_run` | 48 | 48 | 0 | 0 | 876 | 4,021 |
+| IT_NORD | `solar_at_night` | 6 | 6 | 0 | 0 | 57,987 | 67,733 |
+
+None of the 128 known cases is among the forest's marked anomalies. Conclusion: **the forest complements the rules.** It finds unusual combinations of values (it is built for those), while persistent faults (stuck runs, zero runs, night solar) look normal one hour at a time and are caught by the rules. The validation rests on few known cases (one placeholder hour, two zero-load hours, six night-solar hours in IT_NORD), so it is evidence about the kind of fault the forest misses, not a precise measure of its accuracy.
+
+### 12.5 Result of the first full run (6 Nov 2026, 12:39 UTC, `clean.zone_hourly` 465,979 rows, unchanged by the run)
+
+| Zone | error | warning | info |
+|---|---|---|---|
+| DE | 0 | 0 | 2,302 |
+| DK_1 | 2 | 71 | 3,401 |
+| GB_GBN | 0 | 49 | 108 |
+| IT_NORD | 0 | 6 | 655 |
+| NO_2 | 0 | 0 | 4,209 |
+
+10,803 flag rows in total (2 error, 126 warning, 10,675 info); 465,116 hours scored (DE 103,763; DK_1 103,613; GB_GBN 50,258; IT_NORD 103,713; NO_2 103,769), 2,328 marked. A second run reproduced the same counts. Runtime 109 s: start Spark and read 11.1 s, rules and flag staging 56.9 s, flag replace 0.2 s, Isolation Forest 7.2 s, scores written and replaced 18.0 s, report rows 14.0 s, VACUUM and unchanged-check 1.6 s. Completeness per zone and column (present, filled, leading, interior and trailing NULLs) is in the report.

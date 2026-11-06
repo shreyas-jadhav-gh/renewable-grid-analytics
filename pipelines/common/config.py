@@ -294,6 +294,86 @@ def _parse_clean_settings(value: Any) -> CleanConfig:
     return CleanConfig(max_fill_hours=_whole_number("global.clean.max_fill_hours", top["max_fill_hours"], 0, 24))
 
 
+def _number(path: str, value: Any, low: float, high: float) -> float:
+    """A YAML number (int or float) within [low, high]; bools and strings are refused."""
+    if not _is_number(value) or not low <= value <= high:
+        raise ValueError(f"{path} must be a number from {low} to {high}, got {value!r}")
+    return float(value)
+
+
+# Rule/column pairs a zone may switch off (zones.yaml `quality.exempt`).
+EXEMPTABLE_CHECKS = (
+    "stuck_price", "stuck_load", "stuck_solar", "stuck_wind",
+    "forecast_gap_load", "forecast_gap_solar", "forecast_gap_wind",
+)
+
+
+def _parse_quality_settings(value: Any) -> QualityConfig:
+    """Read `global.quality`: every threshold of the quality rules and the Isolation Forest settings.
+
+    Why strict: these numbers decide what gets flagged for review. A typo must stop the run, not move a threshold
+    quietly, and a missing key must not fall back to a default hidden in code.
+    """
+    top = _exact_keys("global.quality", value, {"price_limits", "price_placeholders", "price_zero_run_hours", "stuck", "night_solar", "spike", "forecast_gap", "isolation_forest"})
+    limits = _exact_keys("quality.price_limits", top["price_limits"], {"min_eur_mwh", "max_eur_mwh"})
+    low = _number("price_limits.min_eur_mwh", limits["min_eur_mwh"], -100_000, 0)
+    high = _number("price_limits.max_eur_mwh", limits["max_eur_mwh"], 0, 100_000)
+    marks = top["price_placeholders"]
+    if not isinstance(marks, list) or not all(_is_number(m) for m in marks) or len(set(marks)) != len(marks):
+        raise ValueError(f"quality.price_placeholders must be a list of distinct numbers (empty for none), got {marks!r}")
+    stuck = _exact_keys("quality.stuck", top["stuck"], {"price_hours", "load_hours", "wind_hours", "solar_hours", "materiality_pct_of_max"})
+    night = _exact_keys("quality.night_solar", top["night_solar"], {"min_pct_of_rolling_max", "rolling_hours"})
+    spike = _exact_keys("quality.spike", top["spike"], {"window_hours", "z", "price_floor_eur_mwh", "level_floor_pct_of_median"})
+    gap = _exact_keys("quality.forecast_gap", top["forecast_gap"], {"load_pct_of_mean", "default_pct_of_max", "rolling_hours"})
+    iforest = _exact_keys("quality.isolation_forest", top["isolation_forest"], {"n_estimators", "random_state", "top_share_pct", "price_mad_floor_eur_mwh", "price_window_hours"})
+    return QualityConfig(
+        price_min=low, price_max=high, price_placeholders=tuple(float(m) for m in marks),
+        zero_run_hours=_whole_number("quality.price_zero_run_hours", top["price_zero_run_hours"], 2, 168),
+        stuck_price_hours=_whole_number("stuck.price_hours", stuck["price_hours"], 2, 168),
+        stuck_load_hours=_whole_number("stuck.load_hours", stuck["load_hours"], 2, 168),
+        stuck_wind_hours=_whole_number("stuck.wind_hours", stuck["wind_hours"], 2, 168),
+        stuck_solar_hours=_whole_number("stuck.solar_hours", stuck["solar_hours"], 2, 168),
+        stuck_materiality_pct=_number("stuck.materiality_pct_of_max", stuck["materiality_pct_of_max"], 0, 100),
+        night_solar_pct=_number("night_solar.min_pct_of_rolling_max", night["min_pct_of_rolling_max"], 0.01, 100),
+        night_rolling_hours=_whole_number("night_solar.rolling_hours", night["rolling_hours"], 24, 24 * 365),
+        spike_window_hours=_whole_number("spike.window_hours", spike["window_hours"], 3, 24 * 90),
+        spike_z=_number("spike.z", spike["z"], 1, 1000),
+        spike_price_floor=_number("spike.price_floor_eur_mwh", spike["price_floor_eur_mwh"], 0, 10_000),
+        spike_level_floor_pct=_number("spike.level_floor_pct_of_median", spike["level_floor_pct_of_median"], 0, 1000),
+        gap_load_pct_of_mean=_number("forecast_gap.load_pct_of_mean", gap["load_pct_of_mean"], 1, 1000),
+        gap_default_pct_of_max=_number("forecast_gap.default_pct_of_max", gap["default_pct_of_max"], 1, 1000),
+        gap_rolling_hours=_whole_number("forecast_gap.rolling_hours", gap["rolling_hours"], 24, 24 * 365),
+        if_n_estimators=_whole_number("isolation_forest.n_estimators", iforest["n_estimators"], 10, 5000),
+        if_random_state=_whole_number("isolation_forest.random_state", iforest["random_state"], 0, 2**31 - 1),
+        if_top_share_pct=_number("isolation_forest.top_share_pct", iforest["top_share_pct"], 0.01, 50),
+        if_price_mad_floor=_number("isolation_forest.price_mad_floor_eur_mwh", iforest["price_mad_floor_eur_mwh"], 0.01, 1000),
+        if_price_window_hours=_whole_number("isolation_forest.price_window_hours", iforest["price_window_hours"], 24, 24 * 365),
+    )
+
+
+def _parse_zone_quality(zone_id: str, value: Any) -> ZoneQuality:
+    """Read the optional per-zone `quality` block: own wind/solar forecast-gap thresholds and checks the zone is exempt from.
+
+    Why strict: an exemption switches a check off for a zone, so a typo must fail loudly instead of silently
+    exempting nothing (or the wrong thing).
+    """
+    if value is None:
+        return ZoneQuality()
+    if not isinstance(value, dict) or not value or not set(value) <= {"forecast_gap_pct_of_max", "exempt"}:
+        raise ValueError(f"Zone {zone_id}: quality needs keys from ['exempt', 'forecast_gap_pct_of_max'], got {value!r}")
+    gaps = value.get("forecast_gap_pct_of_max") or {}
+    if not isinstance(gaps, dict) or not set(gaps) <= {"wind", "solar"}:
+        raise ValueError(f"Zone {zone_id}: quality.forecast_gap_pct_of_max needs keys from ['solar', 'wind'], got {gaps!r}")
+    exempt = value.get("exempt") or []
+    if not isinstance(exempt, list) or len(set(exempt)) != len(exempt) or any(e not in EXEMPTABLE_CHECKS for e in exempt):
+        raise ValueError(f"Zone {zone_id}: quality.exempt must be a list of distinct names from {list(EXEMPTABLE_CHECKS)}, got {exempt!r}")
+    return ZoneQuality(
+        gap_wind_pct=_number(f"Zone {zone_id}: gap wind", gaps["wind"], 1, 1000) if "wind" in gaps else None,
+        gap_solar_pct=_number(f"Zone {zone_id}: gap solar", gaps["solar"], 1, 1000) if "solar" in gaps else None,
+        exempt=tuple(exempt),
+    )
+
+
 def _parse_windows(zone_id: str, items: list[dict[str, Any]], key: str, allow_sequence: bool) -> tuple[AreaWindow, ...]:
     """Parse a list of area windows; `quantities_areas` may not carry auction-sequence settings."""
     windows = []
@@ -368,6 +448,44 @@ class CleanConfig:
 
 
 @dataclass(frozen=True)
+class QualityConfig:
+    """Thresholds of the quality rules (clean.quality_flags) and the Isolation Forest, all from global.quality."""
+
+    price_min: float  # inclusive: a price equal to the limit is legal
+    price_max: float  # inclusive
+    price_placeholders: tuple[float, ...]  # exact values that are placeholders in a price series (GB 999)
+    zero_run_hours: int  # exactly 0.0 for at least this many hours in a row
+    stuck_price_hours: int
+    stuck_load_hours: int
+    stuck_wind_hours: int
+    stuck_solar_hours: int
+    stuck_materiality_pct: float  # a stuck run only counts if its value is above this percent of the column's maximum
+    night_solar_pct: float  # solar above this percent of its rolling maximum while radiation is 0 at T-1, T, T+1
+    night_rolling_hours: int
+    spike_window_hours: int
+    spike_z: float
+    spike_price_floor: float  # EUR/MWh: a price spike also needs |x - median| at least this
+    spike_level_floor_pct: float  # load/wind: |x - median| at least this percent of the median
+    gap_load_pct_of_mean: float
+    gap_default_pct_of_max: float
+    gap_rolling_hours: int
+    if_n_estimators: int
+    if_random_state: int
+    if_top_share_pct: float  # the highest-scoring share of a zone's hours is marked is_anomaly
+    if_price_mad_floor: float
+    if_price_window_hours: int
+
+
+@dataclass(frozen=True)
+class ZoneQuality:
+    """Per-zone quality overrides: own wind/solar forecast-gap thresholds and checks the zone is exempt from."""
+
+    gap_wind_pct: float | None = None  # percent of the rolling maximum actual; None = the global default
+    gap_solar_pct: float | None = None
+    exempt: tuple[str, ...] = ()  # names from EXEMPTABLE_CHECKS
+
+
+@dataclass(frozen=True)
 class Zone:
     """One bidding zone: its OPSD columns per measure, ENTSO-E areas and overall date range."""
 
@@ -383,6 +501,7 @@ class Zone:
     consumption_exceptions: tuple[ConsumptionException, ...] = ()  # narrow ranges where the consumption guard is relaxed
     weather_points: tuple[WeatherPoint, ...] = ()  # proxy locations for Open-Meteo; empty = no weather for this zone
     clean: ZoneClean | None = None  # solar / wind production types for the clean layer; None = take OPSD totals (GB_GBN)
+    quality: ZoneQuality = ZoneQuality()
 
     @property
     def quantity_windows(self) -> tuple[AreaWindow, ...]:
@@ -418,6 +537,7 @@ class GlobalConfig:
     weather_lag_days: int = 6  # default weather end = today - this many days (ERA5 is ~5 days behind)
     incremental: IncrementalConfig = IncrementalConfig()
     clean: CleanConfig = CleanConfig()
+    quality: QualityConfig | None = None  # required in zones.yaml; the default only lets other code build a GlobalConfig
 
 
 @dataclass(frozen=True)
@@ -455,6 +575,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
         weather_lag_days=weather_lag_days,
         incremental=_parse_incremental(g.get("incremental")),
         clean=_parse_clean_settings(g.get("clean")),
+        quality=_parse_quality_settings(g.get("quality")),
     )
 
     zones = tuple(
@@ -471,6 +592,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
             consumption_exceptions=_parse_consumption_exceptions(z["id"], z.get("consumption_exceptions"), _parse_psr_types(z["id"], z.get("psr_types"))),
             weather_points=_parse_weather_points(z["id"], z.get("weather_points")),
             clean=_parse_zone_clean(z["id"], z.get("clean"), _parse_psr_types(z["id"], z.get("psr_types")), _parse_api_flag(z["id"], z.get("api"))),
+            quality=_parse_zone_quality(z["id"], z.get("quality")),
         )
         for z in raw["zones"]
     )

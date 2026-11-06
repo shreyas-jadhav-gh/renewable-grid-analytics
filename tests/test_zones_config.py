@@ -462,3 +462,77 @@ def test_the_global_clean_block_is_required(tmp_path: Path) -> None:
     f.write_text(_zones_text_with("  clean:\n    max_fill_hours: 2\n", ""), encoding="utf-8")
     with pytest.raises(ValueError, match="global.clean"):
         load_zones(f)
+
+
+# ---------- quality layer settings ----------
+
+
+def test_quality_settings_are_read() -> None:
+    q = load_zones().global_.quality
+    assert q is not None
+    assert (q.price_min, q.price_max) == (-500.0, 4000.0)
+    assert q.price_placeholders == (999.0,)
+    assert q.zero_run_hours == 12
+    assert (q.stuck_price_hours, q.stuck_load_hours, q.stuck_wind_hours, q.stuck_solar_hours) == (12, 4, 6, 12)
+    assert q.stuck_materiality_pct == 1.0
+    assert (q.night_solar_pct, q.night_rolling_hours) == (5.0, 720)
+    assert (q.spike_window_hours, q.spike_z, q.spike_price_floor, q.spike_level_floor_pct) == (168, 10.0, 20.0, 10.0)
+    assert (q.gap_load_pct_of_mean, q.gap_default_pct_of_max, q.gap_rolling_hours) == (20.0, 30.0, 720)
+    assert (q.if_n_estimators, q.if_random_state, q.if_top_share_pct, q.if_price_mad_floor) == (200, 42, 0.5, 5.0)
+
+
+def test_zone_quality_blocks_are_read() -> None:
+    cfg = load_zones()
+    got = {z.id: (z.quality.gap_wind_pct, z.quality.gap_solar_pct, z.quality.exempt) for z in cfg.zones}
+    assert got == {
+        "DK_1": (30.0, 30.0, ()),
+        "DE": (15.0, 15.0, ()),
+        "IT_NORD": (None, 30.0, ("stuck_wind", "forecast_gap_wind")),
+        "NO_2": (25.0, None, ()),
+        "GB_GBN": (None, None, ()),
+    }
+
+
+def test_the_price_limit_comment_cites_the_acer_sources() -> None:
+    text = Path("config/zones.yaml").read_text(encoding="utf-8")
+    assert "ACER Decision 02/2026" in text and "ACER Decision 01/2023" in text
+    assert "NOT comparable across zones" in text
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "match"),
+    [
+        ("min_eur_mwh: -500", "min_eur_mwh: 500", "min_eur_mwh"),
+        ("max_eur_mwh: 4000", "max_eur_mwh: '4000'", "max_eur_mwh"),
+        ("price_placeholders: [999]", "price_placeholders: [999, 999]", "distinct"),
+        ("price_placeholders: [999]", "price_placeholders: 999", "list"),
+        ("price_zero_run_hours: 12", "price_zero_run_hours: 1", "price_zero_run_hours"),
+        ("wind_hours: 6,", "wind_hours: 6.5,", "wind_hours"),
+        ("materiality_pct_of_max: 1}", "materiality_pct_of_max: 1, extra: 2}", "exactly the keys"),
+        ("{min_pct_of_rolling_max: 5, rolling_hours: 720}", "{min_pct_of_rolling_max: 0, rolling_hours: 720}", "min_pct_of_rolling_max"),
+        ("window_hours: 168, z: 10,", "window_hours: 168, z: -1,", "spike.z"),
+        ("default_pct_of_max: 30,", "default_pct_of_max: true,", "default_pct_of_max"),
+        ("random_state: 42", "random_state: -1", "random_state"),
+        ("forecast_gap_pct_of_max: {wind: 30, solar: 30}", "forecast_gap_pct_of_max: {wind: 30, solr: 30}", "needs keys"),
+        ("forecast_gap_pct_of_max: {wind: 15, solar: 15}", "forecast_gap_pct_of_max: {wind: 0, solar: 15}", "gap wind"),
+        ("exempt: [stuck_wind, forecast_gap_wind]", "exempt: [stuck_wind, stuck_wnd]", "exempt"),
+        ("exempt: [stuck_wind, forecast_gap_wind]", "exempt: [stuck_wind, stuck_wind]", "distinct"),
+    ],
+    ids=["positive-min", "string-max", "repeated-placeholder", "placeholder-not-list", "zero-run-too-short", "float-hours", "extra-key",
+         "zero-night-share", "negative-z", "bool-default-gap", "negative-seed", "unknown-gap-key", "zero-zone-gap", "unknown-exempt", "repeated-exempt"],
+)
+def test_bad_quality_settings_are_rejected(tmp_path: Path, old: str, new: str, match: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with(old, new), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_zones(f)
+
+
+def test_the_global_quality_block_is_required(tmp_path: Path) -> None:
+    text = Path("config/zones.yaml").read_text(encoding="utf-8")
+    start = text.index("  quality:\n    # SDAC harmonised")
+    end = text.index("  # Open-Meteo Historical Weather API.")
+    f = tmp_path / "zones.yaml"
+    f.write_text(text[:start] + text[end:], encoding="utf-8")
+    with pytest.raises(ValueError, match="global.quality"):
+        load_zones(f)

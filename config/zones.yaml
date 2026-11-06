@@ -38,6 +38,41 @@ global:
   # a longer gap stays empty, and leading or trailing empty hours are never filled.
   clean:
     max_fill_hours: 2
+  # Quality layer (clean.quality_flags, clean.anomaly_scores). Flags never change or delete data; they are for a person to
+  # review. Thresholds were chosen from the distributions of the clean table on 6 Nov 2026 (docs/data_dictionary.md section 12).
+  # Per-zone overrides: the zone's own `quality` block below.
+  quality:
+    # SDAC harmonised min/max clearing prices, INCLUSIVE (-500 is a legal price: DE cleared exactly -500 on 2023-07-02).
+    # Sources: ACER Decision 02/2026 of 4 Feb 2026, Annex I, Article 3 (reference maximum +4000, reference minimum -500 EUR/MWh;
+    # Article 4 can move them: +500 up / -100 down after a trigger, announced 21 days ahead), and ACER Decision 01/2023 of
+    # 10 Jan 2023, recital 82 ("4000 and minus 500 currently applied"). Before the 2022 increase the maximum was 3000
+    # (Decision 04/2017); the date of that increase was not confirmed from the primary texts, and no price in the data exceeds 999,
+    # so one pair of limits is used for the whole period. A price outside the limits is an error: look for a limit step.
+    price_limits: {min_eur_mwh: -500, max_eur_mwh: 4000}
+    # Exact values that are placeholders, not prices (GB_GBN has one hour at exactly 999).
+    price_placeholders: [999]
+    # Exactly 0.0 for this many hours in a row. GB_GBN has two 24-hour runs (Jan 2015); the real zero-price runs of DE, DK_1,
+    # IT_NORD and NO_2 are at most 8 hours, so 12 flags only the placeholders.
+    price_zero_run_hours: 12
+    # The same value for this many hours in a row (hours that were filled or are empty break a run; zero is skipped for solar and
+    # wind, where it is normal). A run only counts if its value is above materiality percent of the column's maximum in the zone:
+    # this drops noise floors (night solar of 0.26 MW) and whole-MW reporting. Load never repeats for 3 hours anywhere.
+    stuck: {price_hours: 12, load_hours: 4, wind_hours: 6, solar_hours: 12, materiality_pct_of_max: 1}
+    # Solar above this percent of its own rolling-30-day maximum while the zone's aligned shortwave radiation is 0 at T-1, T and
+    # T+1 (3 proxy points only, so dawn and dusk never line up exactly). GB_GBN (no weather) and NO_2 (no solar) cannot run it.
+    night_solar: {min_pct_of_rolling_max: 5, rolling_hours: 720}
+    # Robust z = |x - rolling median| / (1.4826 * rolling MAD), centred window; also |x - median| must reach the floor.
+    # Information only: spikes are often real market events.
+    spike: {window_hours: 168, z: 10, price_floor_eur_mwh: 20, level_floor_pct_of_median: 10}
+    # |actual - day-ahead forecast| as percent of the rolling mean actual (load) or of the rolling maximum actual (wind and solar:
+    # a capacity proxy, because a mean that includes nights makes solar gaps look huge). Information only.
+    # NOTE: the wind/solar thresholds were chosen PER ZONE to flag about 1 percent of hours (0.4 to 1.4 percent), so the flag counts
+    # are NOT comparable across zones as a measure of forecast quality.
+    forecast_gap: {load_pct_of_mean: 20, default_pct_of_max: 30, rolling_hours: 720}
+    # Isolation Forest, one model per zone (pipelines/quality/anomaly_scores.py). is_anomaly = the highest top_share_pct of a
+    # zone's scores. Price enters as a robust z (price minus its rolling median, divided by 1.4826 * rolling MAD, MAD at least
+    # price_mad_floor) so the 2021-22 gas crisis does not dominate.
+    isolation_forest: {n_estimators: 200, random_state: 42, top_share_pct: 0.5, price_mad_floor_eur_mwh: 5, price_window_hours: 720}
   # Open-Meteo Historical Weather API. ONE model for the whole period, so the series is consistent
   # ("best match" mixes in ECMWF IFS from 2017). lag_days: the default end of a weather load is
   # today - lag_days (UTC); ERA5 is published about 5 days late, the sixth day is a safety margin.
@@ -98,6 +133,8 @@ zones:
         # series at the same timestamp and every dropped timestamp exists there; otherwise the chunk fails.
         ignore_sequences: [2]
     clean: {solar_types: [B16], wind_types: [B18, B19]}
+    quality:
+      forecast_gap_pct_of_max: {wind: 30, solar: 30}   # DK_1's day-ahead forecasts are loose: 30 percent flags about 1.2-1.4 percent of hours
     weather_points:
       - {point_id: esbjerg, name: Esbjerg, lat: 55.47, lon: 8.45}
       - {point_id: aarhus, name: Aarhus, lat: 56.16, lon: 10.21}
@@ -136,6 +173,8 @@ zones:
         # without it sends no filter, and the loader fails a chunk whose answer has several sequences.
         sequence: 1
     clean: {solar_types: [B16], wind_types: [B18, B19]}
+    quality:
+      forecast_gap_pct_of_max: {wind: 15, solar: 15}   # DE's forecasts are tight: 15 percent flags about 0.8-1.25 percent of hours
     weather_points:
       - {point_id: husum, name: Husum, lat: 54.48, lon: 9.05}
       - {point_id: kassel, name: Kassel, lat: 51.32, lon: 9.50}
@@ -168,6 +207,11 @@ zones:
         end: null
     # IT_NORD has no wind offshore series (no B18 rows exist) and its onshore wind is negligible.
     clean: {solar_types: [B16], wind_types: [B19]}
+    quality:
+      forecast_gap_pct_of_max: {solar: 30}   # about 0.5 percent of hours
+      # IT_NORD wind has negligible capacity and is reported in whole MW (it sits at exactly 1.0 MW for up to 54 hours), so a
+      # stuck run or a forecast gap there says nothing about data quality.
+      exempt: [stuck_wind, forecast_gap_wind]
     weather_points:
       - {point_id: turin, name: Turin, lat: 45.07, lon: 7.69}
       - {point_id: milan, name: Milan, lat: 45.46, lon: 9.19}
@@ -191,6 +235,8 @@ zones:
     # B18 series for NO_2 only from 2025-08-25 and it holds zeros (checked 2026-10-14), so adding it would make total
     # wind missing for every hour before that date.
     clean: {solar_types: [], wind_types: [B19]}
+    quality:
+      forecast_gap_pct_of_max: {wind: 25}   # about 0.8 percent of hours
     weather_points:
       - {point_id: stavanger, name: Stavanger, lat: 58.97, lon: 5.73}
       - {point_id: kristiansand, name: Kristiansand, lat: 58.15, lon: 8.00}

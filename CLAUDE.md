@@ -189,6 +189,22 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   of the same shape did NOT reproduce it, so the exact trigger is unproven. A diagnostic on the real frame hung again with the default settings. Fix in
   `clean_zone_hourly.py` (`STAGING_WRITE_OVERRIDES`): `batchsize=1000`, `reWriteBatchedInserts=false` for this write only; two full builds
   then ran cleanly. `jdbc_options("write")` keeps the old defaults for narrow tables (the smoke test used them fine); re-test before using them on a wide one.
+- Quality layer, part B: `python -m pipelines.quality.run_quality` (not wired into the hourly run) reads `clean.zone_hourly` and NEVER changes it (row
+  count, newest `built_at` and an exact integer checksum are compared before and after). It writes `clean.quality_flags` (long format, one row per zone,
+  hour, column, rule; `severity` error = impossible: `negative_generation`, `load_not_positive`, `price_outside_limits`; warning = suspicious:
+  `price_placeholder`, `price_zero_run`, `solar_at_night`, `stuck_value`; info = often real: `spike_mad`, `forecast_gap`), `clean.anomaly_scores`
+  (Isolation Forest, one model per zone: price as robust z, load, total wind, solar, cyclic hour and weekday; scikit-learn 1.9.1, seed 42; top 0.5 percent
+  `is_anomaly`) and a report per run (`ops.quality_runs`, `ops.quality_report`, `logs/quality_report_<UTC>.md`). DDL `sql/009` (applied by the run);
+  rules `pipelines/processing/quality_rules.py` (Spark), model `pipelines/quality/anomaly_scores.py`, writes `pipelines/quality/quality_store.py`
+  (staging, then ONE transaction; scores via COPY). All thresholds are in `config/zones.yaml` `global.quality` plus per-zone `quality` blocks (validated in
+  `config.py`); price limits -500/+4000 EUR/MWh inclusive cite ACER Decisions 02/2026 and 01/2023. Wind/solar forecast-gap percentages are chosen per zone to
+  flag about 1 percent of hours, so those counts are NOT comparable across zones. IT_NORD wind is exempt from the stuck and forecast-gap rules.
+  Same lock file as the incremental update and the clean build (exit 3 if not obtained), advisory lock 80000009; exit 5 if the scores would be empty.
+  Result 6 Nov 2026: 10,803 flags (2 error, 126 warning, 10,675 info), 465,116 hours scored, 2,328 marked; 109 s (rules and flag staging 56.9 s the longest
+  stage). The forest ranks none of the 128 known cases (rule errors/warnings) among its marked anomalies: it complements the rules (unusual combinations
+  vs persistent faults); the validation rests on few cases. The temporal-feature variants were tried and NOT adopted (they shifted the top anomalies to
+  dawn and dusk); numbers in `docs/data_dictionary.md` section 12. Tests: `tests/test_quality_*.py`, `tests/test_anomaly_scores.py`, `tests/test_run_quality.py`
+  (rule tests are Spark-marked, about 5 min).
 - Database: create a dedicated login role for the pipeline (password in `.env`); do not use `postgres` in pipeline code.
 - Orchestration: Apache Airflow is the target, but it does not run natively on Windows (needs WSL2 or Docker).
   Fallback: a scheduled Python script via Windows Task Scheduler. Do not install Airflow without asking.
