@@ -536,3 +536,64 @@ def test_the_global_quality_block_is_required(tmp_path: Path) -> None:
     f.write_text(text[:start] + text[end:], encoding="utf-8")
     with pytest.raises(ValueError, match="global.quality"):
         load_zones(f)
+
+
+# ---------- analytics settings: local time zone, value-factor technologies, thresholds ----------
+
+import yaml  # noqa: E402
+
+from pipelines.common.config import DEFAULT_ZONES_PATH  # noqa: E402
+
+
+def _load_variant(tmp_path: Path, edit) -> object:
+    """Load a copy of zones.yaml after `edit(raw_dict)` changed it."""
+    raw = yaml.safe_load(DEFAULT_ZONES_PATH.read_text(encoding="utf-8"))
+    edit(raw)
+    path = tmp_path / "zones.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return load_zones(path)
+
+
+def test_every_zone_has_its_local_time_zone_and_value_factor_list() -> None:
+    cfg = load_zones()
+    assert {z.id: z.timezone for z in cfg.zones} == {
+        "DK_1": "Europe/Copenhagen", "DE": "Europe/Berlin", "IT_NORD": "Europe/Rome", "NO_2": "Europe/Oslo", "GB_GBN": "Europe/London",
+    }
+    assert {z.id: z.analytics.value_factors for z in cfg.zones} == {
+        "DK_1": ("wind",), "DE": ("wind", "solar"), "IT_NORD": ("solar",), "NO_2": ("wind",), "GB_GBN": ("wind", "solar"),
+    }
+
+
+def test_global_analytics_thresholds() -> None:
+    a = load_zones().global_.analytics
+    assert (a.deep_negative_eur_mwh, a.unstable_mean_price_eur_mwh, a.min_hours_for_daily_volatility) == (-100.0, 10.0, 18)
+
+
+@pytest.mark.parametrize("bad", ["Europe/Atlantis", "", None, 5, "Berlin"])
+def test_a_bad_timezone_is_refused(tmp_path: Path, bad: object) -> None:
+    with pytest.raises(ValueError, match="timezone"):
+        _load_variant(tmp_path, lambda raw: raw["zones"][0].__setitem__("timezone", bad))
+
+
+def test_a_missing_timezone_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="timezone is required"):
+        _load_variant(tmp_path, lambda raw: raw["zones"][1].pop("timezone"))
+
+
+@pytest.mark.parametrize("bad", [["hydro"], ["wind", "wind"], "wind", [1]])
+def test_bad_value_factor_lists_are_refused(tmp_path: Path, bad: object) -> None:
+    with pytest.raises(ValueError, match="value_factors"):
+        _load_variant(tmp_path, lambda raw: raw["zones"][0]["analytics"].__setitem__("value_factors", bad))
+
+
+def test_unknown_analytics_keys_are_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="analytics"):
+        _load_variant(tmp_path, lambda raw: raw["zones"][0]["analytics"].__setitem__("typo", 1))
+    with pytest.raises(ValueError, match="global.analytics"):
+        _load_variant(tmp_path, lambda raw: raw["global"]["analytics"].__setitem__("typo", 1))
+
+
+@pytest.mark.parametrize(("key", "bad"), [("deep_negative_eur_mwh", 5), ("unstable_mean_price_eur_mwh", 0), ("min_hours_for_daily_volatility", 30), ("min_hours_for_daily_volatility", 18.5)])
+def test_out_of_range_analytics_thresholds_are_refused(tmp_path: Path, key: str, bad: object) -> None:
+    with pytest.raises(ValueError, match=key):
+        _load_variant(tmp_path, lambda raw: raw["global"]["analytics"].__setitem__(key, bad))

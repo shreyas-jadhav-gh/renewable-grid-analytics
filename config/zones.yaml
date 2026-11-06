@@ -31,6 +31,10 @@
 #   listed type is missing for that hour, so list ONLY the types a zone really has. An empty list means "this zone
 #   has no such series" (the column stays empty). A zone without a `clean` block (GB_GBN) takes solar and total
 #   wind from its OPSD columns, and has no onshore/offshore split.
+# - `timezone` (per zone, required): IANA name of the local time of the zone's day-ahead auctions. The analytics layer cuts
+#   delivery days, months and years at LOCAL midnight (summer-time days have 23 or 25 hours); storage stays UTC.
+# - `analytics` (per zone, required): {value_factors: [wind, solar]}, the technologies that are material in the zone; only
+#   those get a value factor (the others stay NULL).
 
 global:
   # Clean layer (python -m pipelines.processing.clean_zone_hourly). max_fill_hours: an INTERIOR gap (empty hours
@@ -73,6 +77,13 @@ global:
     # zone's scores. Price enters as a robust z (price minus its rolling median, divided by 1.4826 * rolling MAD, MAD at least
     # price_mad_floor) so the 2021-22 gas crisis does not dominate.
     isolation_forest: {n_estimators: 200, random_state: 42, top_share_pct: 0.5, price_mad_floor_eur_mwh: 5, price_window_hours: 720}
+  # Analytics layer (python -m pipelines.processing.build_analytics). deep_negative: is_deep_negative = price <= this (Nicolosi 2010 uses -100).
+  # unstable_mean_price: a period whose mean price (over the hours used for a value factor) is closer to 0 than this has an unstable
+  # ratio and is flagged, never hidden. min_hours_for_daily_volatility: a local day with fewer valid price hours gets no daily volatility.
+  analytics:
+    deep_negative_eur_mwh: -100
+    unstable_mean_price_eur_mwh: 10
+    min_hours_for_daily_volatility: 18
   # Open-Meteo Historical Weather API. ONE model for the whole period, so the series is consistent
   # ("best match" mixes in ECMWF IFS from 2017). lag_days: the default end of a weather load is
   # today - lag_days (UTC); ERA5 is published about 5 days late, the sixth day is a safety margin.
@@ -117,6 +128,8 @@ global:
 zones:
   - id: DK_1
     role: core
+    timezone: Europe/Copenhagen                # local time of the auctions: days, months and years of the analytics layer are cut here
+    analytics: {value_factors: [wind]}   # technologies that are material here; others get no value factor
     opsd_measures:
       price_day_ahead: DK_1_price_day_ahead
       load_actual: DK_1_load_actual_entsoe_transparency
@@ -144,6 +157,8 @@ zones:
 
   - id: DE
     role: core
+    timezone: Europe/Berlin                # local time of the auctions: days, months and years of the analytics layer are cut here
+    analytics: {value_factors: [wind, solar]}   # technologies that are material here; others get no value factor
     # OPSD national DE_ columns for load, wind and solar. They exclude Luxembourg.
     # No price_day_ahead here on purpose: the German price comes from the API for the whole period.
     # Luxembourg/Austria breaks (measured, see docs/data_dictionary.md): API DE_LU includes Luxembourg
@@ -184,6 +199,8 @@ zones:
 
   - id: IT_NORD
     role: core
+    timezone: Europe/Rome                # local time of the auctions: days, months and years of the analytics layer are cut here
+    analytics: {value_factors: [solar]}   # technologies that are material here; others get no value factor
     # Wind is ONSHORE only (OPSD has no total-wind column for this zone); it is also negligible.
     opsd_measures:
       price_day_ahead: IT_NORD_price_day_ahead
@@ -221,6 +238,8 @@ zones:
 
   - id: NO_2
     role: core
+    timezone: Europe/Oslo                # local time of the auctions: days, months and years of the analytics layer are cut here
+    analytics: {value_factors: [wind]}   # technologies that are material here; others get no value factor
     # Wind is ONSHORE only (OPSD has no total-wind column for this zone). No solar series exists.
     opsd_measures:
       price_day_ahead: NO_2_price_day_ahead
@@ -246,6 +265,8 @@ zones:
 
   - id: GB_GBN
     role: comparison              # historical comparison only, 2015 to Sep 2020
+    timezone: Europe/London                # local time of the auctions: days, months and years of the analytics layer are cut here
+    analytics: {value_factors: [wind, solar]}   # technologies that are material here; others get no value factor
     # api: false = never load this zone from the ENTSO-E API (OPSD already covers its whole range).
     # Optional on every zone; the default is true. All API loaders (prices, load, generation,
     # forecasts) must honour it.

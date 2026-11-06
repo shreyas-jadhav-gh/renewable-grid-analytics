@@ -16,6 +16,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 import yaml
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -374,6 +375,44 @@ def _parse_zone_quality(zone_id: str, value: Any) -> ZoneQuality:
     )
 
 
+VALUE_FACTOR_TECHNOLOGIES = ("wind", "solar")
+
+
+def _parse_timezone(zone_id: str, value: Any) -> str:
+    """Read the zone's local time zone (an IANA name such as Europe/Berlin).
+
+    Why strict: day-ahead auctions sell LOCAL delivery days, so the analytics layer cuts days, months and years at local midnight.
+    A wrong or misspelt name would shift every daily KPI, so it must stop the run.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Zone {zone_id}: timezone is required (an IANA name such as Europe/Berlin), got {value!r}")
+    name = value.strip()
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"Zone {zone_id}: timezone {name!r} is not a known IANA time zone") from exc
+    return name
+
+
+def _parse_zone_analytics(zone_id: str, value: Any) -> ZoneAnalytics:
+    """Read the per-zone `analytics` block: for which technologies value factors are computed (where the technology is material)."""
+    value = _exact_keys(f"Zone {zone_id}: analytics", value, {"value_factors"})
+    items = value["value_factors"]
+    if not isinstance(items, list) or len(set(map(str, items))) != len(items) or any(i not in VALUE_FACTOR_TECHNOLOGIES for i in items):
+        raise ValueError(f"Zone {zone_id}: analytics.value_factors must be a list of distinct names from {list(VALUE_FACTOR_TECHNOLOGIES)}, got {items!r}")
+    return ZoneAnalytics(value_factors=tuple(items))
+
+
+def _parse_analytics_settings(value: Any) -> AnalyticsConfig:
+    """Read `global.analytics`: the thresholds of the analytics layer (negative price limit, unstable value factor, daily volatility minimum)."""
+    top = _exact_keys("global.analytics", value, {"deep_negative_eur_mwh", "unstable_mean_price_eur_mwh", "min_hours_for_daily_volatility"})
+    return AnalyticsConfig(
+        deep_negative_eur_mwh=_number("global.analytics.deep_negative_eur_mwh", top["deep_negative_eur_mwh"], -1000, 0),
+        unstable_mean_price_eur_mwh=_number("global.analytics.unstable_mean_price_eur_mwh", top["unstable_mean_price_eur_mwh"], 0.01, 1000),
+        min_hours_for_daily_volatility=_whole_number("global.analytics.min_hours_for_daily_volatility", top["min_hours_for_daily_volatility"], 2, 23),
+    )
+
+
 def _parse_windows(zone_id: str, items: list[dict[str, Any]], key: str, allow_sequence: bool) -> tuple[AreaWindow, ...]:
     """Parse a list of area windows; `quantities_areas` may not carry auction-sequence settings."""
     windows = []
@@ -486,6 +525,22 @@ class ZoneQuality:
 
 
 @dataclass(frozen=True)
+class ZoneAnalytics:
+    """Per-zone analytics settings: the technologies whose value factor is computed (those that are material in the zone)."""
+
+    value_factors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AnalyticsConfig:
+    """Thresholds of the analytics layer (zones.yaml `global.analytics`)."""
+
+    deep_negative_eur_mwh: float = -100.0  # is_deep_negative = price <= this
+    unstable_mean_price_eur_mwh: float = 10.0  # a period whose mean price is closer to 0 than this has an unstable value factor
+    min_hours_for_daily_volatility: int = 18  # a local day with fewer valid price hours gets no daily_volatility
+
+
+@dataclass(frozen=True)
 class Zone:
     """One bidding zone: its OPSD columns per measure, ENTSO-E areas and overall date range."""
 
@@ -502,6 +557,8 @@ class Zone:
     weather_points: tuple[WeatherPoint, ...] = ()  # proxy locations for Open-Meteo; empty = no weather for this zone
     clean: ZoneClean | None = None  # solar / wind production types for the clean layer; None = take OPSD totals (GB_GBN)
     quality: ZoneQuality = ZoneQuality()
+    timezone: str = "UTC"  # IANA name of the local time of the zone's auctions (zones.yaml requires it)
+    analytics: ZoneAnalytics = ZoneAnalytics()
 
     @property
     def quantity_windows(self) -> tuple[AreaWindow, ...]:
@@ -538,6 +595,7 @@ class GlobalConfig:
     incremental: IncrementalConfig = IncrementalConfig()
     clean: CleanConfig = CleanConfig()
     quality: QualityConfig | None = None  # required in zones.yaml; the default only lets other code build a GlobalConfig
+    analytics: AnalyticsConfig = AnalyticsConfig()
 
 
 @dataclass(frozen=True)
@@ -576,6 +634,7 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
         incremental=_parse_incremental(g.get("incremental")),
         clean=_parse_clean_settings(g.get("clean")),
         quality=_parse_quality_settings(g.get("quality")),
+        analytics=_parse_analytics_settings(g.get("analytics")),
     )
 
     zones = tuple(
@@ -593,6 +652,8 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
             weather_points=_parse_weather_points(z["id"], z.get("weather_points")),
             clean=_parse_zone_clean(z["id"], z.get("clean"), _parse_psr_types(z["id"], z.get("psr_types")), _parse_api_flag(z["id"], z.get("api"))),
             quality=_parse_zone_quality(z["id"], z.get("quality")),
+            timezone=_parse_timezone(z["id"], z.get("timezone")),
+            analytics=_parse_zone_analytics(z["id"], z.get("analytics")),
         )
         for z in raw["zones"]
     )

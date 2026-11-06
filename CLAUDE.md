@@ -205,6 +205,19 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   vs persistent faults); the validation rests on few cases. The temporal-feature variants were tried and NOT adopted (they shifted the top anomalies to
   dawn and dusk); numbers in `docs/data_dictionary.md` section 12. Tests: `tests/test_quality_*.py`, `tests/test_anomaly_scores.py`, `tests/test_run_quality.py`
   (rule tests are Spark-marked, about 5 min).
+- Analytics layer, part C: `python -m pipelines.processing.build_analytics` (not wired into the hourly run) reads `clean.zone_hourly`, `clean.quality_flags` and
+  `clean.anomaly_scores` (read only) and builds `analytics.zone_hourly` (465,979 rows), `zone_daily` (19,416), `zone_monthly` (641) and `zone_yearly` (54); DDL `sql/010`, rules
+  `pipelines/processing/analytics_rules.py` (Spark, one function per metric), read-only checks `python -m pipelines.quality.analytics_verification`. Same pattern as part A: shared
+  lock file, advisory lock 80000010, four `*_staging` tables written with `batchsize=1000` and no rewriting, then ONE transaction replaces all four finals (refused, exit 5, if a
+  staging table is empty or its hours do not add up to the clean rows), `VACUUM (ANALYZE)`, full rebuild. Each zone has a `timezone` and an `analytics.value_factors` list in
+  `config/zones.yaml`, plus `global.analytics` thresholds (deep negative -100, unstable value factor below 10 EUR/MWh mean price, daily volatility needs 18 price hours); all validated in
+  `config.py`. Days, months and years are LOCAL (a day has 23, 24 or 25 hours); storage is UTC. KPI hours = hours without an error-severity flag (hour level; 2 hours today, both
+  DK_1); filled values count. Residual load and `vre_share` treat NO_2 solar as 0 (no solar series); in other zones a missing solar hour gives NULL. `share_band` is a per-zone decile
+  by `cume_dist` (ties share a band) and moves when data are added. `is_negative`, `is_deep_negative` and `is_anomaly` are NULL when the price (or the score) is missing, never false.
+  Value factors only for the material technologies, with `_unstable` flagged, never hidden. GB_GBN prices come from OPSD with the currency (EUR or GBP) still unconfirmed; ratios are
+  not affected. Verified 6 Nov 2026: DE negative hours 211 (2019), 246 (Jan to 30 Sep 22:00 UTC 2020), 27 (DE_LU start to end of 2018), 576 (2025, equal to `sql/queries/03`; all by UTC
+  year), DK_1 539 until 2020-09-30 22:00 UTC; DE negative hours by UTC / local year differ by one hour in 2018, 2022 and 2023, so state the year definition. Full rebuild 37.5 s and
+  39.4 s with identical table checksums. Tests: `tests/test_analytics_*.py` (the rule tests are Spark-marked and slow, about 8 min, because every test plans several joins).
 - Database: create a dedicated login role for the pipeline (password in `.env`); do not use `postgres` in pipeline code.
 - Orchestration: Apache Airflow is the target, but it does not run natively on Windows (needs WSL2 or Docker).
   Fallback: a scheduled Python script via Windows Task Scheduler. Do not install Airflow without asking.

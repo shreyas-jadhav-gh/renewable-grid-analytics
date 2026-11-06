@@ -2,7 +2,7 @@
 
 **Project:** Renewable Grid Integration and Price Volatility Analytics
 **Last updated:** 6 November 2026
-**Status:** OPSD source columns inspected; derived metrics and flags defined (section 7) after the literature review. ENTSO-E raw tables are loaded (section 6.1). Open-Meteo weather is loaded into the raw layer and verified (section 8).
+**Status:** OPSD source columns inspected; derived metrics and flags defined after the literature review and built in the analytics layer (sections 7 and 13). ENTSO-E raw tables are loaded (section 6.1). Open-Meteo weather is loaded into the raw layer and verified (section 8).
 
 ## 1. Sources
 
@@ -149,24 +149,26 @@ The cause of the German differences is not found.
 
 ## 7. Derived metrics and flags (analytics layer)
 
-Computed in SQL in the DEE pipeline and stored in the analytics tables. All are planned; none has been computed yet.
+Built in part C (6 Nov 2026) by `python -m pipelines.processing.build_analytics` from `clean.zone_hourly`, `clean.quality_flags` and `clean.anomaly_scores`; tables, rules and verification results are in section 13. Storage is UTC; "local" means the zone's own time zone (`timezone` in `config/zones.yaml`), because day-ahead auctions sell local delivery days. Still planned (not built): `shap_wind`, `shap_solar` (ML layer).
 
 | Field | Definition | Unit | Basis |
 |---|---|---|---|
-| `residual_load` | load minus wind minus solar | MW | Standard way to relate price to renewables |
-| `vre_share` | (wind + solar) / load | fraction | OPSD has no hydro, so this is the variable renewable share, not the full renewable share |
-| `share_band` | decile of `vre_share` within each zone | 1 to 10 | Effect is not linear in share [6] |
-| `value_factor_wind`, `value_factor_solar` | generation-weighted average price / time-weighted average price, per zone and year | ratio | Hirth (2013) [6]; only where the technology is material: wind for DK_1, DE, NO_2, GB; solar for DE, IT_NORD, GB |
-| `daily_volatility` | standard deviation of the 24 hourly prices of a UTC day | EUR/MWh | Volatility as an outcome [7] |
-| `is_negative` | price < 0 | flag | Negative prices kept in every sample |
-| `is_deep_negative` | price <= -100 | flag | Threshold used in Nicolosi (2010) [8] |
-| `hour_utc`, `weekday`, `month`, `year` | calendar fields from `utc_timestamp` | | Conditions for negative prices; month-by-year effects |
-| `mtu_minutes` | resolution of the source value before hourly averaging: 60, or 15 where the source publishes 15-minute values (taken from `resolution_minutes` per row; the start differs by zone, see known issues). Early IT_NORD and NO_2 values with 15 are hourly prices repeated four times | minutes | Regime flag; hourly averages hide variation within the hour |
-| `price_zone` | `DE_AT_LU` before 22:00 UTC 30 Sep 2018, `DE_LU` after | label | Regime flag for the German split |
-| `source` | `OPSD` or `API` | label | Provenance of each value |
-| `is_filled` | value filled or interpolated by the pipeline | flag | Marker columns, following OPSD practice [1] |
-| `anomaly_score`, `is_anomaly` | Isolation Forest score and flag on each hour's combination of price, load, wind, solar and time; for review, never used to delete data | score, flag | Liu, Ting & Zhou (2008); ML layer in data quality |
-| `shap_wind`, `shap_solar` | SHAP contribution of wind and of solar to the modelled price (LightGBM), per hour; averaged per zone and year for the dashboard | EUR/MWh | Lundberg & Lee (2017); explainable ML in the EDA |
+| `residual_load_mw` | load - total wind - solar. NO_2 has no solar series: solar counts as 0 there. In a zone that has a solar series, a missing solar hour makes the value NULL (no silent zero) | MW | Standard way to relate price to renewables |
+| `vre_share` | (total wind + solar) / load, same NO_2 rule. Not capped: DK_1 can exceed 1. NULL if load is NULL or not positive | fraction | OPSD has no hydro, so this is the variable renewable share, not the full renewable share |
+| `share_band` | decile 1 to 10 of `vre_share` within each zone over the full period at build time: `least(10, ceil(10 * cume_dist))` among hours that have a share. Equal shares always get the same band (`ntile` would split ties arbitrarily). The bands shift when data are added | 1 to 10 | Effect is not linear in share [6] |
+| `value_factor_wind`, `value_factor_solar` | (generation-weighted mean price) / (time-weighted mean price), both over the KPI hours where the price AND that technology's generation exist; per zone and local month or year. Only where the technology is material (`analytics.value_factors` in `zones.yaml`): wind for DK_1, DE, NO_2, GB_GBN; solar for DE, IT_NORD, GB_GBN. Other zones: NULL. Companion columns `_hours` (hours behind the ratio), `_mean_price_eur_mwh` (the denominator) and `_unstable` (true when the absolute mean price is below 10 EUR/MWh, `global.analytics.unstable_mean_price_eur_mwh`: the ratio is then unreliable; shown, never hidden) | ratio | Hirth (2013) [6] |
+| `daily_volatility` | SAMPLE standard deviation of the KPI hourly prices of one LOCAL delivery day (23, 24 or 25 hours); NULL with fewer than 18 price hours (`min_hours_for_daily_volatility`). Monthly and yearly tables hold the mean over their days that have one | EUR/MWh | Volatility as an outcome [7] |
+| `is_negative` | price < 0 (zero is not negative). NULL if the price is NULL | flag | Negative prices kept in every sample |
+| `is_deep_negative` | price <= -100 (`global.analytics.deep_negative_eur_mwh`). NULL if the price is NULL | flag | Threshold used in Nicolosi (2010) [8] |
+| `hour_utc`, `local_hour`, `local_date`, `local_weekday` (ISO, 1 = Monday), `local_month`, `local_year` | calendar fields; `local_date` is the delivery day. On the day summer time ends the local 02:00 hour occurs twice: the UTC timestamp is the key, not the local hour | | Conditions for negative prices; month-by-year effects |
+| `price_mtu_minutes` | resolution of the source price rows before hourly averaging: 60, or 15 (taken per row, never from a date; see section 11). Carried from the clean table | minutes | Regime flag; hourly averages hide variation within the hour |
+| `price_area` | `DE_AT_LU` until 2018-09-30 21:00 UTC, `DE_LU` from 22:00 (other zones: the zone id). Carried from the clean table | label | Regime flag for the German split |
+| `has_error_flag`, `has_warning_flag` | any `clean.quality_flags` row of that severity for the hour, on any column | flag | Quality layer (section 12) |
+| `is_anomaly` | Isolation Forest top share (section 12.3). NULL = the hour was not scored (a feature is missing): "not checked" is not "checked and normal". For review only, never used to delete data | flag | Liu, Ting & Zhou (2008) |
+
+**GB_GBN prices:** they come from OPSD and their currency (EUR or GBP) is still unconfirmed. Every GB price column and price KPI in the analytics tables (`price_eur_mwh`, price mean, min, max, volatility, and the fixed -100 and 10 thresholds for deep-negative and unstable) carries that uncertainty; the column name says EUR/MWh only as the common label. Value factors are ratios of two prices in the same unit and are not affected.
+
+**KPI hours:** hours without an error-severity flag. Every daily, monthly and yearly KPI leaves out the other hours (counted in `hours_excluded_error`); filled values count (they are marked in the clean layer). The hourly table keeps all hours.
 
 ## 8. Weather (Open-Meteo ERA5, raw layer)
 
@@ -394,3 +396,46 @@ None of the 128 known cases is among the forest's marked anomalies. Conclusion: 
 | NO_2 | 0 | 0 | 4,209 |
 
 10,803 flag rows in total (2 error, 126 warning, 10,675 info); 465,116 hours scored (DE 103,763; DK_1 103,613; GB_GBN 50,258; IT_NORD 103,713; NO_2 103,769), 2,328 marked. A second run reproduced the same counts. Runtime 109 s: start Spark and read 11.1 s, rules and flag staging 56.9 s, flag replace 0.2 s, Isolation Forest 7.2 s, scores written and replaced 18.0 s, report rows 14.0 s, VACUUM and unchanged-check 1.6 s. Completeness per zone and column (present, filled, leading, interior and trailing NULLs) is in the report.
+
+## 13. Analytics layer (part C): `analytics.zone_hourly`, `zone_daily`, `zone_monthly`, `zone_yearly`
+
+Built by `python -m pipelines.processing.build_analytics` (Spark; DDL `sql/010`; not yet part of the hourly run). A full rebuild each time: Spark writes the four `*_staging` tables, then ONE transaction replaces all four final tables, then `VACUUM (ANALYZE)`. The swap is refused (exit 5, nothing changed) if a staging table is empty, if the hourly rows per zone differ from `clean.zone_hourly`, or if the daily, monthly or yearly `hours_in_timeline` do not add up to those rows. It takes the same lock file as the other runs. Definitions of the derived fields: section 7.
+
+| Table | One row per | Rows (6 Nov 2026) | Main content |
+|---|---|---|---|
+| `analytics.zone_hourly` | zone and UTC hour | 465,979 (= `clean.zone_hourly`) | price, load, total wind, solar and the two forecasts, residual load, `vre_share`, `share_band`, negative flags, local calendar, error / warning / anomaly flags |
+| `analytics.zone_daily` | zone and local delivery day | 19,416 | mean / min / max price, `daily_volatility`, negative and deep-negative hours, mean `vre_share`, mean residual load, `hours_in_day` (23, 24 or 25), `hours_in_timeline`, `hours_with_price`, `hours_excluded_error` |
+| `analytics.zone_monthly` | zone and local month | 641 | time-weighted mean price, mean daily volatility, negative hours, mean `vre_share`, value factors, completeness counts |
+| `analytics.zone_yearly` | zone and local year | 54 | the same for the year (built from the hourly rows, not from the monthly ones) |
+
+`hours_in_timeline` counts the hours a zone's timeline has inside the period; it is less than the full length on the first and last day (the timeline starts at 2015-01-01 00:00 UTC, which is 01:00 local, and ends at the newest hour any series has). Time-weighted mean price: every KPI hour counts once.
+
+### 13.1 Verification (6 Nov 2026, `python -m pipelines.quality.analytics_verification`, read-only; all checks pass)
+
+- **Hours:** all four tables account for the 465,979 `clean.zone_hourly` hours per zone. Every local day has 23, 24 or 25 hours; for every complete local year the day lengths add up to the real length of the year (`hours_in_day` sums), and the `hours_in_timeline` sums equal the hourly rows of that local year.
+- **Negative-price hours** (counted on the hourly table, UTC calendar year, the definition of `sql/queries/03`): DE 211 in 2019; 246 from 2020-01-01 to 2020-09-30 22:00 UTC; 27 from 2018-09-30 22:00 UTC to the end of 2018; 576 in 2025 (equal to `sql/queries/03`). DK_1: 539 from 2015-01-01 to 2020-09-30 22:00 UTC. The year definition matters at the boundary: DE by UTC year / by local year is 133 / 134 (2018), 70 / 69 (2022) and 300 / 301 (2023), and equal in the other years from 2018 to 2025. The yearly table (local years) can therefore differ by one hour from a UTC-year count.
+- **Error-flag exclusion:** 2 hours in the whole data have an error flag, both DK_1 hours with a price; they are left out of every DK_1 KPI, and neither is a negative-price hour (yearly negative and deep-negative hours equal the hourly counts). Hours without a price: DE 119, DK_1 25, GB_GBN 96, IT_NORD 144, NO_2 25.
+- **Spot check** DK_1 2019-07-15 10:00 UTC: load 2,505.29, total wind 793.33 (the known values), solar 209.46, residual load 1,502.50 MW, `vre_share` 0.4003, `share_band` 4.
+- **Share bands:** each of the 10 bands holds one tenth of a zone's hours with a share (band sizes differ by at most one hour; IT_NORD and NO_2 are exactly equal). Hours not scored by the Isolation Forest (`is_anomaly` NULL): DE 132, DK_1 282, GB_GBN 141, IT_NORD 182, NO_2 126.
+- **Rebuild is reproducible:** a second full rebuild gave the same MD5 per table (without `built_at`).
+- **Runtime:** 37.5 s for the first full rebuild (start Spark 4.6 s, plan 4.6 s, write hourly staging 18.5 s, daily 1.4 s, monthly 1.5 s, yearly 1.3 s, swap 3.3 s, VACUUM 0.4 s), 39.4 s for the second.
+
+### 13.2 Value factors by local year (complete years 2015 to 2025)
+
+\* = unstable (the mean price over the hours used is below 10 EUR/MWh in absolute value). GB_GBN ends in September 2020, so 2020 is a partial year for it. An empty cell means no value factor for that zone and technology. These are associations, not causes.
+
+| Year | DK_1 wind | DE wind | DE solar | IT_NORD solar | NO_2 wind | GB_GBN wind | GB_GBN solar |
+|---|---|---|---|---|---|---|---|
+| 2015 | 0.859 | 0.857 | 0.970 | 1.015 | 1.012 | 0.963 | 1.061 |
+| 2016 | 0.902 | 0.863 | 0.922 | 0.948 | 0.993 | 0.966 | 0.947 |
+| 2017 | 0.879 | 0.819 | 0.924 | 0.948 | 0.997 | 0.997 | 0.938 |
+| 2018 | 0.899 | 0.858 | 0.985 | 1.002 | 0.984 | 0.994 | 0.983 |
+| 2019 | 0.903 | 0.871 | 0.927 | 0.986 | 1.002 | 0.979 | 0.961 |
+| 2020 | 0.760 | 0.829 | 0.804 | 0.883 | 1.073* | 0.961 | 0.947 |
+| 2021 | 0.863 | 0.859 | 0.779 | 0.848 | 1.023 |  |  |
+| 2022 | 0.757 | 0.737 | 0.944 | 1.026 | 0.883 |  |  |
+| 2023 | 0.793 | 0.839 | 0.758 | 0.855 | 0.909 |  |  |
+| 2024 | 0.783 | 0.838 | 0.589 | 0.895 | 0.915 |  |  |
+| 2025 | 0.845 | 0.884 | 0.516 | 0.819 | 0.903 |  |  |
+
+Germany: wind and solar are below 1 in all 12 local years of the yearly table (2015 to 2026, 2026 partial), and the solar value factor falls over the years (linear slope -0.041 per year); 2022, the gas-price crisis year, is a break in that decline (0.944). 9 of NO_2's 143 months are flagged unstable, none in the other zones.
