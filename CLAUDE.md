@@ -28,7 +28,7 @@ The data pipeline is a separate repo (C:\\EDA\_DEE\_Project\\GitHub\\renewable-g
 
 \- Long jobs (over 5 minutes) avoid :25-:35 past the hour, when the pipeline runs.
 
-\- Git: local repo, no remote. Commit only when asked; check git status first; stage explicit paths only.
+\- Git: local repo with a private GitHub remote for backup. Claude Code never pushes; I push myself. Commit only when asked; check git status first; stage explicit paths only.
 
 &#x20; .env, .venv and outputs/ are never committed.
 
