@@ -53,4 +53,11 @@ CREATE TABLE IF NOT EXISTS ops.freshness (
     PRIMARY KEY (run_id, zone_id, series)
 );
 
-CREATE INDEX IF NOT EXISTS runs_started_at_idx ON ops.runs (started_at);
+-- Guarded by a catalog check so a run that changes nothing takes no lock on the table (a reader must never make an hourly run wait).
+DO $$
+BEGIN
+    IF to_regclass('ops.runs_started_at_idx') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS runs_started_at_idx ON ops.runs (started_at);
+    END IF;
+END
+$$;

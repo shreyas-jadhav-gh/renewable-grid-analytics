@@ -27,5 +27,12 @@ CREATE TABLE IF NOT EXISTS raw.entsoe_quantities (
 );
 
 -- Replace-per-chunk deletes and per-month row counts filter on these columns.
-CREATE INDEX IF NOT EXISTS entsoe_quantities_area_measure_ts_idx
-    ON raw.entsoe_quantities (area, measure, psr_type, utc_timestamp);
+-- Guarded by a catalog check so a run that changes nothing takes no lock on the table (a reader must never make an hourly run wait).
+DO $$
+BEGIN
+    IF to_regclass('raw.entsoe_quantities_area_measure_ts_idx') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS entsoe_quantities_area_measure_ts_idx
+            ON raw.entsoe_quantities (area, measure, psr_type, utc_timestamp);
+    END IF;
+END
+$$;

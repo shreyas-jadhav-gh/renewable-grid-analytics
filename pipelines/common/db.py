@@ -13,6 +13,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL, Engine
+from sqlalchemy.exc import OperationalError
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +68,25 @@ def check_connection() -> tuple[str, str]:
     return user, version
 
 
-def apply_sql_file(path: Path | str, engine: Engine | None = None) -> None:
+class DdlLockTimeout(RuntimeError):
+    """A startup DDL file could not get its lock in time (usually a reader transaction that is still open)."""
+
+
+DDL_LOCK_TIMEOUT = "30s"
+
+
+def apply_sql_file(path: Path | str, engine: Engine | None = None, lock_timeout: str = DDL_LOCK_TIMEOUT) -> None:
     """Run a plain-SQL file (e.g. sql/002_raw_opsd.sql) as the pipeline role, in one transaction.
 
     Why: DDL for tables the pipeline owns must be applied by `grid_pipeline`, not `postgres`, so the
-    owner is right. One transaction means a file applies fully or not at all. Only for plain SQL:
+    owner is right. One transaction means a file applies fully or not at all. The whole file goes to the
+    server as ONE string (no splitting on semicolons), so `DO $$ ... $$` blocks work. Only for plain SQL:
     files with psql meta-commands (like 001_roles_and_schemas.sql) must be run with psql.
+
+    `SET LOCAL lock_timeout` lasts for this transaction only: a statement that cannot get its lock within
+    `lock_timeout` fails with a clear message instead of waiting for ever behind someone else's open
+    transaction (an unattended hourly run must not hang). The files also check the catalog first, so in
+    steady state they ask for no lock at all.
     """
     path = Path(path)
     sql = path.read_text(encoding="utf-8")
@@ -80,7 +94,15 @@ def apply_sql_file(path: Path | str, engine: Engine | None = None) -> None:
     engine = engine or get_engine()
     try:
         with engine.begin() as conn:
+            conn.exec_driver_sql(f"SET LOCAL lock_timeout = '{lock_timeout}'")
             conn.exec_driver_sql(sql)  # driver-level: no ':name' bind parsing of the file's text
+    except OperationalError as exc:
+        if "lock timeout" in str(exc).lower() or "could not obtain lock" in str(exc).lower():
+            raise DdlLockTimeout(
+                f"{path.name}: could not get a lock within {lock_timeout}. Another session probably holds an open transaction on one of its "
+                "tables (a notebook or report that was left open). Close it and run again. Nothing was changed."
+            ) from exc
+        raise
     finally:
         if own_engine:
             engine.dispose()

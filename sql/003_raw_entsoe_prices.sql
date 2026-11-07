@@ -22,5 +22,12 @@ CREATE TABLE IF NOT EXISTS raw.entsoe_day_ahead_prices (
 );
 
 -- Replace-per-area-and-month deletes and per-month row counts filter on these two columns.
-CREATE INDEX IF NOT EXISTS entsoe_day_ahead_prices_area_ts_idx
-    ON raw.entsoe_day_ahead_prices (area, utc_timestamp);
+-- Guarded by a catalog check so a run that changes nothing takes no lock on the table (a reader must never make an hourly run wait).
+DO $$
+BEGIN
+    IF to_regclass('raw.entsoe_day_ahead_prices_area_ts_idx') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS entsoe_day_ahead_prices_area_ts_idx
+            ON raw.entsoe_day_ahead_prices (area, utc_timestamp);
+    END IF;
+END
+$$;

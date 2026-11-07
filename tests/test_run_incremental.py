@@ -200,13 +200,116 @@ def test_series_behind_make_a_warning_but_exit_0(conn: Connection, tmp_path: Pat
     assert runs(conn)[0][:2] == ("warning", 0)
 
 
-def test_a_failed_chunk_makes_exit_1_and_status_failed(conn: Connection, tmp_path: Path) -> None:
+def test_a_failed_chunk_makes_status_partial_and_exit_6(conn: Connection, tmp_path: Path) -> None:
     loaders = ok_loaders(quantities=lambda chunk: FakeReport("failed", 0, "guard says no", None) if chunk.zone_id == "NO_2" else FakeReport())
-    assert start_run(conn, tmp_path, loaders=loaders) == 1
-    assert runs(conn)[0][:2] == ("failed", 1)
+    assert start_run(conn, tmp_path, loaders=loaders) == ri.EXIT_PARTIAL == 6
+    assert runs(conn)[0][:2] == ("partial", 6)
     failed = conn.execute(text(f"SELECT component, zone_id, status, error_message FROM {T.items} WHERE status = 'failed'")).all()
     assert len(failed) == 1 and failed[0][:3] == ("quantities", "NO_2", "failed") and "guard says no" in failed[0][3]
     assert conn.execute(text(f"SELECT count(*) FROM {T.items} WHERE status = 'ok'")).scalar_one() == 11
+
+
+def test_the_partial_message_says_how_many_chunks_and_groups_failed(conn: Connection, tmp_path: Path) -> None:
+    total: list[str] = []
+    failing: list[str] = []
+
+    def quantities(chunk):
+        total.append("q")
+        if chunk.zone_id == "NO_2":
+            failing.append("q")
+            return FakeReport("failed", 0, "guard says no", None)
+        return FakeReport()
+
+    loaders = ok_loaders(quantities=quantities, prices=lambda chunk: (total.append("p"), FakeReport())[1], weather=lambda chunk: (total.append("w"), FakeReport())[1])
+    start_run(conn, tmp_path, loaders=loaders)
+    assert 0 < len(failing) < len(total)
+    assert runs(conn)[0][6].startswith(f"partial: {len(failing)} of {len(total)} chunks failed (1 of 12 groups); 12 component/zone groups")
+
+
+def test_a_fully_offline_hour_reads_all_chunks_failed(conn: Connection, tmp_path: Path) -> None:
+    calls: list[int] = []
+    offline = {c: (lambda chunk: (calls.append(1), FakeReport("failed", 0, "ConnectionError", None))[1]) for c in ri.COMPONENTS}
+    assert start_run(conn, tmp_path, loaders=offline) == 6
+    assert runs(conn)[0][6].startswith(f"partial: {len(calls)} of {len(calls)} chunks failed (12 of 12 groups)")
+
+
+def test_a_run_without_failures_has_no_partial_text(conn: Connection, tmp_path: Path) -> None:
+    start_run(conn, tmp_path)
+    assert "partial" not in runs(conn)[0][6]
+
+
+# ---------- weather is fetched only when due ----------
+
+
+@contextmanager
+def begin_on(conn: Connection) -> Iterator[Connection]:
+    yield conn
+
+
+def weather_items(conn: Connection) -> dict[str, tuple]:
+    rows = conn.execute(text(f"SELECT zone_id, status, chunks_ok, error_message FROM {T.items} WHERE component = 'weather' ORDER BY zone_id")).all()
+    return {r[0]: tuple(r[1:]) for r in rows}
+
+
+def counting_loaders(calls: list[str]):
+    return ok_loaders(weather=lambda chunk: (calls.append(chunk.zone_id), FakeReport())[1])
+
+
+def test_weather_is_fetched_when_the_run_log_has_no_success_yet(conn: Connection, tmp_path: Path) -> None:
+    calls: list[str] = []
+    start_run(conn, tmp_path, loaders=counting_loaders(calls))
+    assert sorted(calls) == sorted(ZONES) and {v[0] for v in weather_items(conn).values()} == {"ok"}
+
+
+def test_weather_not_due_is_skipped_logged_and_never_a_failure(conn: Connection, tmp_path: Path) -> None:
+    calls: list[str] = []
+    start_run(conn, tmp_path, loaders=counting_loaders(calls))  # first run: all four fetched, finished_at = real now
+    calls.clear()
+    code = ri.run(
+        CFG, datetime.now(UTC) + timedelta(hours=1), ri.COMPONENTS, [], "--test", engine=None, begin=lambda: begin_on(conn), loaders=counting_loaders(calls),
+        lock_path=tmp_path / "run.lock", log_file="logs/test.log", tables=T, apply_ddl=False, latest=latest_up_to_date(), series_latest=series_up_to_date(),
+        ops_ready=lambda e: True, repo_root=tmp_path,
+    )
+    assert code == 0 and calls == []  # an hour later: nothing fetched
+    second = conn.execute(text(f"SELECT run_id FROM {T.runs} ORDER BY run_id DESC LIMIT 1")).scalar_one()
+    rows = conn.execute(text(f"SELECT zone_id, status, chunks_ok, chunks_failed, rows_written, error_message FROM {T.items} WHERE run_id = :r AND component = 'weather'"), {"r": second}).all()
+    assert len(rows) == 4 and all(r[1] == "skipped" and r[2:5] == (0, 0, 0) and r[5].startswith("not due: last success 1.0 h ago, interval 20 h") for r in rows)
+    message = conn.execute(text(f"SELECT message, status FROM {T.runs} WHERE run_id = :r"), {"r": second}).one()
+    assert "8 component/zone groups" in message[0] and "4 weather groups not due" in message[0]
+    assert message[1] in ("ok", "warning")  # 'warning' only because the made-up newest values are old at the real clock; never failed or partial
+
+
+def test_a_zone_whose_last_weather_fetch_failed_is_retried_while_the_others_skip(conn: Connection, tmp_path: Path) -> None:
+    start_run(conn, tmp_path, loaders=ok_loaders(weather=lambda chunk: FakeReport("failed", 0, "offline", None) if chunk.zone_id == "DK_1" else FakeReport()))
+    calls: list[str] = []
+    ri.run(
+        CFG, datetime.now(UTC) + timedelta(hours=1), ri.COMPONENTS, [], "--test", engine=None, begin=lambda: begin_on(conn), loaders=counting_loaders(calls),
+        lock_path=tmp_path / "run.lock", log_file="logs/test.log", tables=T, apply_ddl=False, latest=latest_up_to_date(), series_latest=series_up_to_date(),
+        ops_ready=lambda e: True, repo_root=tmp_path,
+    )
+    assert calls == ["DK_1"]  # failed zone: still due; the three that succeeded: not due
+
+
+def test_a_missed_block_of_hours_is_caught_by_the_next_run_that_finds_it_due(conn: Connection, tmp_path: Path) -> None:
+    start_run(conn, tmp_path, loaders=counting_loaders([]))
+    calls: list[str] = []
+    ri.run(
+        CFG, datetime.now(UTC) + timedelta(hours=20, minutes=1), ri.COMPONENTS, [], "--test", engine=None, begin=lambda: begin_on(conn),
+        loaders=counting_loaders(calls), lock_path=tmp_path / "run.lock", log_file="logs/test.log", tables=T, apply_ddl=False,
+        latest=latest_up_to_date(), series_latest=series_up_to_date(), ops_ready=lambda e: True, repo_root=tmp_path,
+    )
+    assert sorted(calls) == sorted(ZONES)
+
+
+def test_force_weather_fetches_even_when_not_due(conn: Connection, tmp_path: Path) -> None:
+    start_run(conn, tmp_path, loaders=counting_loaders([]))
+    calls: list[str] = []
+    ri.run(
+        CFG, datetime.now(UTC) + timedelta(hours=1), ri.COMPONENTS, [], "--test", engine=None, begin=lambda: begin_on(conn), loaders=counting_loaders(calls),
+        lock_path=tmp_path / "run.lock", log_file="logs/test.log", tables=T, apply_ddl=False, latest=latest_up_to_date(), series_latest=series_up_to_date(),
+        ops_ready=lambda e: True, repo_root=tmp_path, force_weather=True,
+    )
+    assert sorted(calls) == sorted(ZONES)
 
 
 def test_a_held_lock_exits_3_and_writes_nothing(conn: Connection, tmp_path: Path) -> None:
@@ -271,7 +374,9 @@ def test_unknown_component_is_a_usage_error() -> None:
     assert info.value.code == 2
 
 
-def test_dry_run_prints_the_windows_and_touches_nothing(caplog: pytest.LogCaptureFixture) -> None:
+def test_dry_run_prints_the_windows_and_touches_nothing(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # the lock file lives in tmp_path: the real one exists whenever a scheduled run is going, which must not decide this test
+    monkeypatch.setattr(ri, "LOCK_PATH", tmp_path / "run.lock")
     try:
         engine = db.get_engine()
         engine.connect().close()

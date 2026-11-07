@@ -12,12 +12,16 @@ What a run does
  4. run the stages in order. The clean, quality and analytics builds receive the held lock (they do not take it again) and ONE shared
     Spark session, which is stopped in a finally.
 Stage policy
- - Failed ingestion CHUNKS (the stage's exit code 1) do not stop the chain: the later stages rebuild from what is stored, and the freshness
-   report shows what is behind. The run still exits 1.
+ - Failed ingestion CHUNKS (the stage's own exit code stays 1) do not stop the chain: the later stages rebuild from what is stored, and the
+   freshness report shows what is behind. The ingestion stage is recorded 'partial' and, if every other stage is ok, the run is 'partial'
+   with exit code 6; its message says how many chunks failed ('partial: 12 of 40 chunks failed (5 of 12 groups)').
  - A stage that raises, or returns non-zero (ingestion crashing, or clean/quality/analytics returning 1, 3 or 5), fails; every later stage is
-   recorded 'skipped' and the run exits 1. The log says which tables are still the previous good ones (see FAILURE_NOTES).
-Exit codes: 0 all stages ok (series 'behind' only make the run status 'warning'); 1 a stage failed or was refused, or ingestion had failed
-chunks; 2 usage error; 3 the run lock was held for the whole wait; 4 the ops schema is missing (an admin must run sql/006_ops_schema_admin.sql).
+   recorded 'skipped' and the run exits 1 (status 'failed'). The log says which tables are still the previous good ones (see FAILURE_NOTES).
+ - Weather is fetched only for zones that are due (`weather_min_interval_hours`); not-due zones are 'skipped' items, never failures.
+   `--force-weather` fetches regardless.
+Exit codes: 0 all stages ok (series 'behind' only make the run status 'warning'); 1 a stage failed or was refused, or the run crashed;
+2 usage error; 3 the run lock was held for the whole wait; 4 the ops schema is missing (an admin must run sql/006_ops_schema_admin.sql);
+6 partial: all stages finished, but some downloads failed after their retries (before 7 Nov 2026 this case was exit 1).
 Each stage's own exit code (3 or 5 for the builds) is kept in its ops.run_stages row. The four commands also work on their own.
 """
 
@@ -51,6 +55,7 @@ from pipelines.orchestration.windows import COMPONENTS, plan_windows, read_lates
 logger = logging.getLogger(__name__)
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_LOCK_HELD, EXIT_NO_OPS_SCHEMA = 0, 1, 2, 3, 4
+EXIT_PARTIAL = ri.EXIT_PARTIAL  # 6: every stage finished, but some downloads failed after their retries
 ENTRY_POINT = "run_pipeline"
 LOCK_WAIT_MINUTES = 10
 STAGE_NAMES = ("ingestion", "clean", "quality", "analytics")
@@ -74,6 +79,8 @@ class StageOutcome:
     message: str = ""
     proceed: bool = True  # False = skip every later stage
     behind: bool = False  # ingestion only: some series are behind (run status 'warning')
+    partial: bool = False  # ingestion only: some downloads failed after their retries; the stage row says 'partial', not 'failed'
+    headline: str = ""  # ingestion only: 'partial: 12 of 40 chunks failed (5 of 12 groups)', also put in front of the run message
 
 
 class SharedSpark:
@@ -120,6 +127,7 @@ class Context:
     components: Sequence[str]
     zone_ids: Sequence[str]
     extras: dict[str, Any] = field(default_factory=dict)
+    force_weather: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,9 +144,12 @@ def builds_outcome(name: str, code: int) -> StageOutcome:
 def ingestion_stage(loaders: dict | None = None) -> Stage:
     def run(ctx: Context) -> StageOutcome:
         use = loaders if loaders is not None else ri.default_loaders(ctx.cfg, ctx.engine.begin, ctx.now)
-        outcome = ri.run_ingestion(ctx.cfg, ctx.now, ctx.components, ctx.zone_ids, ctx.engine, use, ctx.log, ctx.run_id)
-        # failed chunks do NOT stop the chain: the later stages rebuild from what is stored
-        return StageOutcome(EXIT_FAILED if outcome.failed else EXIT_OK, outcome.message, proceed=True, behind=bool(outcome.behind))
+        outcome = ri.run_ingestion(ctx.cfg, ctx.now, ctx.components, ctx.zone_ids, ctx.engine, use, ctx.log, ctx.run_id, force_weather=ctx.force_weather)
+        # failed chunks do NOT stop the chain: the later stages rebuild from what is stored. The stage is 'partial' (its own exit code stays 1).
+        return StageOutcome(
+            EXIT_FAILED if outcome.failed else EXIT_OK, outcome.message, proceed=True, behind=bool(outcome.behind),
+            partial=bool(outcome.failed), headline=outcome.headline,
+        )
 
     return Stage("ingestion", run)
 
@@ -197,14 +208,16 @@ def run_stages(stages: Sequence[Stage], ctx: Context, skip: dict[str, str]) -> l
         finally:
             ctx.spark.release_cache()
         seconds = time.perf_counter() - t0
-        status = "ok" if outcome.exit_code == 0 else "failed"
+        status = "ok" if outcome.exit_code == 0 else ("partial" if outcome.partial else "failed")
         message = outcome.message
         if outcome.exit_code != 0:
             message = f"{message}; {FAILURE_NOTES[stage.name]}" if message else FAILURE_NOTES[stage.name]
-            logger.error("Stage %s FAILED (exit code %d): %s", stage.name, outcome.exit_code, message)
+            logger.log(logging.WARNING if outcome.partial else logging.ERROR, "Stage %s %s (exit code %d): %s", stage.name, status.upper(), outcome.exit_code, message)
         ctx.log.finish_stage(ctx.run_id, stage.name, status, outcome.exit_code, datetime.now(UTC), seconds, message)
         ctx.extras.setdefault("behind", False)
         ctx.extras["behind"] = ctx.extras["behind"] or outcome.behind
+        if outcome.headline:
+            ctx.extras["headline"] = outcome.headline
         summary.append((stage.name, status, outcome.exit_code, seconds, message))
         logger.info("Stage %d %s: %s in %.1f s", seq, stage.name, status, seconds)
         if not outcome.proceed:
@@ -231,6 +244,7 @@ def run(
     repo_root: Path = REPO_ROOT,
     spark_tmp_dir: Path | None = SPARK_TMP_DIR,
     spark: SharedSpark | None = None,
+    force_weather: bool = False,
 ) -> int:
     """One real chain run (writes data and the run log). Returns the exit code."""
     if not ops_ready(engine):
@@ -267,7 +281,7 @@ def run(
         logger.info("Run %d started: stages=%s git=%s dirty=%s", run_id, ",".join(s.name for s in stages), commit, dirty)
         for note in lock.notes:
             logger.warning("%s", note)
-        ctx = Context(cfg, now, engine, log, run_id, lock, shared, components, zone_ids)
+        ctx = Context(cfg, now, engine, log, run_id, lock, shared, components, zone_ids, force_weather=force_weather)
         try:
             summary = run_stages(stages, ctx, {"ingestion": "--skip-ingestion"} if skip_ingestion else {})
         except Exception as exc:  # noqa: BLE001 - always close the run row
@@ -275,9 +289,13 @@ def run(
             log.finish(run_id, datetime.now(UTC), "failed", EXIT_FAILED, f"unexpected {type(exc).__name__}: {exc}"[:2000])
             return EXIT_FAILED
         failed = [s for s in summary if s[1] == "failed"]
-        status = "failed" if failed else ("warning" if ctx.extras.get("behind") else "ok")
-        exit_code = EXIT_FAILED if failed else EXIT_OK
+        partial = [s for s in summary if s[1] == "partial"]
+        # precedence: a failed stage beats partial downloads, which beat 'series behind', which beat ok
+        status = "failed" if failed else ("partial" if partial else ("warning" if ctx.extras.get("behind") else "ok"))
+        exit_code = EXIT_FAILED if failed else (EXIT_PARTIAL if partial else EXIT_OK)
         message = "; ".join(f"{name} {st}" + (f" {sec:.0f}s" if st != "skipped" else "") for name, st, _, sec, _ in summary)
+        if ctx.extras.get("headline"):
+            message = f"{ctx.extras['headline']}; {message}"
         log.finish(run_id, datetime.now(UTC), status, exit_code, message)
         for name, st, code, sec, msg in summary:
             logger.info("   %-10s %-8s exit %-4s %7.1f s  %s", name, st, "-" if code is None else code, sec, msg[:160])
@@ -295,7 +313,7 @@ def run(
 
 def dry_run_lines(
     cfg: ZonesConfig, now: datetime, engine: Engine, components: Sequence[str], zone_ids: Sequence[str], skip_ingestion: bool,
-    lock_path: Path = ri.LOCK_PATH, spark_tmp_dir: Path | None = SPARK_TMP_DIR,
+    lock_path: Path = ri.LOCK_PATH, spark_tmp_dir: Path | None = SPARK_TMP_DIR, force_weather: bool = False,
 ) -> list[str]:
     """What a real run would do. Reads the database and the lock file; writes, locks and deletes nothing."""
     info = read_lock(lock_path)
@@ -310,8 +328,9 @@ def dry_run_lines(
         lines.append("Stage 1 ingestion: skipped (--skip-ingestion)")
     else:
         windows = plan_windows(cfg, read_latest(engine), now, components, zone_ids or None)
+        last_weather = {} if force_weather else ri.weather_last_success_for_dry_run(engine)
         lines.append(f"Stage 1 ingestion: {len(windows)} windows (nothing is fetched)")
-        lines += [f"    {line}" for line in ri.describe_plan(windows, cfg, now)]
+        lines += [f"    {line}" for line in ri.describe_plan(windows, cfg, now, last_weather, force_weather)]
     lines += [
         "Stage 2 clean: full rebuild of clean.zone_hourly (shared Spark session)",
         "Stage 3 quality: rule flags, Isolation Forest, report (shared Spark session)",
@@ -328,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-ingestion", action="store_true", help="run only the clean, quality and analytics stages")
     parser.add_argument("--components", default=",".join(COMPONENTS), help=f"ingestion components, comma list from {', '.join(COMPONENTS)}")
     parser.add_argument("--zone", action="append", default=[], help="ingestion zone id (repeatable; default: all with api: true)")
+    parser.add_argument("--force-weather", action="store_true", help="fetch weather for every zone even if its last fetch is newer than weather_min_interval_hours")
     parser.add_argument("--lock-wait-minutes", type=int, default=LOCK_WAIT_MINUTES, help="how long to wait for the run lock before giving up with exit 3 (default 10)")
     args = parser.parse_args(argv)
     components = [c.strip() for c in args.components.split(",") if c.strip()]
@@ -343,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.dry_run:
             logger.info("DRY RUN at %s (nothing is fetched, locked, written or deleted)", f"{now:%Y-%m-%dT%H:%M:%SZ}")
-            for line in dry_run_lines(cfg, now, engine, components, args.zone, args.skip_ingestion):
+            for line in dry_run_lines(cfg, now, engine, components, args.zone, args.skip_ingestion, force_weather=args.force_weather):
                 logger.info("%s", line)
             return EXIT_OK
         log_path = ri.setup_file_logging(ri.LOGS_DIR, now, "run_pipeline")
@@ -351,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
             return run(
                 cfg, now, components, args.zone, " ".join(argv if argv is not None else sys.argv[1:]), engine, engine.begin, default_stages(),
                 skip_ingestion=args.skip_ingestion, lock_wait=timedelta(minutes=args.lock_wait_minutes), log_file=log_path.relative_to(REPO_ROOT).as_posix(),
+                force_weather=args.force_weather,
             )
         except Exception:  # noqa: BLE001 - make sure a crash before the run row exists still reaches the log file
             logger.exception("The run could not start or finish")

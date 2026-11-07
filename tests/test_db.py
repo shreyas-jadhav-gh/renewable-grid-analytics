@@ -124,7 +124,8 @@ def test_apply_sql_file_runs_whole_file_in_one_transaction(tmp_path: Path) -> No
     f.write_text("create table t (a int); -- a: comment with a colon\n", encoding="utf-8")
     engine = _RecordingEngine()
     db.apply_sql_file(f, engine=engine)  # type: ignore[arg-type]
-    assert engine.conn.statements == [f.read_text(encoding="utf-8")]
+    # a lock timeout first (same transaction), then the whole file as ONE string
+    assert engine.conn.statements == ["SET LOCAL lock_timeout = '30s'", f.read_text(encoding="utf-8")]
     assert engine.committed is True
     assert engine.disposed is False  # a caller-supplied engine is not ours to dispose
 

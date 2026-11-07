@@ -57,10 +57,13 @@ class ItemResult:
     chunks_failed: int = 0
     rows_written: int = 0
     revised_values: int = 0
-    error_message: str | None = None
+    error_message: str | None = None  # for a skipped group: the reason it was not due
+    skipped: bool = False  # not fetched on purpose (weather not due yet); never a failure
 
     @property
     def status(self) -> str:
+        if self.skipped:
+            return "skipped"
         if self.chunks_failed:
             return "failed"
         return "ok" if self.chunks_ok else "empty"
@@ -168,6 +171,17 @@ class RunLog:
                 (run_id, item.component, item.zone_id, item.window_start, item.window_end, item.started_at, item.finished_at, item.chunks_ok,
                  item.chunks_empty, item.chunks_failed, item.rows_written, item.revised_values, item.status, item.error_message),
             )
+
+    def last_success(self, component: str) -> dict[str, datetime]:
+        """Per zone, when the newest successful group of `component` finished (status ok or empty; failed and skipped groups do not count).
+
+        Why from the run log: 'due' must follow what really succeeded, so a missed hour or a failed zone is caught by the next run.
+        """
+        with self._begin() as conn:
+            rows = conn.exec_driver_sql(
+                f"SELECT zone_id, max(finished_at) FROM {self.t.items} WHERE component = %s AND status IN ('ok', 'empty') GROUP BY zone_id", (component,)
+            ).fetchall()
+        return {zone: finished for zone, finished in rows}
 
     def add_freshness(self, run_id: int, rows: Sequence[FreshnessRow]) -> None:
         with self._begin() as conn:

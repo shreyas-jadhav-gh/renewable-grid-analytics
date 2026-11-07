@@ -155,12 +155,41 @@ def test_a_build_that_returns_3_or_5_is_a_failure_and_its_code_is_kept(chain: Ch
     assert chain.runs()[0][1] == 1  # the run's own exit code stays 1
 
 
-def test_failed_ingestion_chunks_still_let_the_downstream_stages_run(chain: Chain) -> None:
-    assert chain.go(chain.stages(ingestion=StageOutcome(1, "2 groups with failed chunks", proceed=True))) == 1
+HEAD = "partial: 12 of 40 chunks failed (5 of 12 groups)"
+
+
+def partial_ingestion(behind: bool = False) -> StageOutcome:
+    return StageOutcome(1, f"{HEAD}; 12 component/zone groups", proceed=True, behind=behind, partial=True, headline=HEAD)
+
+
+def test_failed_ingestion_chunks_make_the_run_partial_exit_6_and_the_later_stages_still_run(chain: Chain) -> None:
+    assert chain.go(chain.stages(ingestion=partial_ingestion())) == rp.EXIT_PARTIAL == 6
     assert chain.calls == NAMES
     rows = {r[1]: r for r in chain.stage_rows()}
-    assert rows["ingestion"][2:4] == ("failed", 1) and rows["analytics"][2] == "ok"
-    assert chain.runs()[0][:2] == ("failed", 1)
+    assert rows["ingestion"][2:4] == ("partial", 1) and HEAD in rows["ingestion"][4] and rows["analytics"][2] == "ok"
+    status, code, _, _, message = chain.runs()[0]
+    assert (status, code) == ("partial", 6) and message.startswith(HEAD + "; ingestion partial ")
+
+
+def test_partial_beats_behind_and_a_failed_stage_beats_partial(chain: Chain) -> None:
+    assert chain.go(chain.stages(ingestion=partial_ingestion(behind=True))) == 6
+    assert chain.runs()[-1][:2] == ("partial", 6)
+    bad = StageOutcome(1, "clean returned exit code 1", proceed=False)
+    assert chain.go(chain.stages(ingestion=partial_ingestion(), clean=bad)) == 1
+    status, code, _, _, message = chain.runs()[-1]
+    assert (status, code) == ("failed", 1) and message.startswith(HEAD)  # the download count stays visible
+    assert {r[1]: r[2] for r in chain.stage_rows()[-4:]} == {"ingestion": "partial", "clean": "failed", "quality": "skipped", "analytics": "skipped"}
+
+
+def test_an_ordinary_ingestion_failure_exit_is_still_a_failed_stage(chain: Chain) -> None:
+    """A stage that returns non-zero WITHOUT the partial flag (for example a crash reported as an outcome) is 'failed'."""
+    assert chain.go(chain.stages(ingestion=StageOutcome(1, "db down", proceed=False))) == 1
+    assert {r[1]: r[2] for r in chain.stage_rows()}["ingestion"] == "failed"
+
+
+def test_the_stage_table_accepts_partial(chain: Chain) -> None:
+    chain.go(chain.stages(ingestion=partial_ingestion()))
+    assert chain.conn.execute(text(f"SELECT count(*) FROM {TEMP.stages} WHERE status = 'partial'")).scalar_one() == 1
 
 
 def test_an_ingestion_stage_that_raises_skips_everything_after_it(chain: Chain) -> None:

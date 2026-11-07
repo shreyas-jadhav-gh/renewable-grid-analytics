@@ -113,6 +113,27 @@ def plan_windows(
     return [w for w in windows if w.start < w.end]
 
 
+def split_weather_due(
+    windows: Sequence[Window], last_success: Mapping[str, datetime], now: datetime, interval_hours: int, force: bool = False,
+) -> tuple[list[Window], list[tuple[Window, str]]]:
+    """Split the windows into (to fetch, [(skipped window, reason)]). Only weather windows can be skipped.
+
+    Why: ERA5 arrives about 6 days late, so fetching it every hour wastes a slow connection. A zone is due when it has never been
+    fetched successfully, or its last success is at least `interval_hours` old (or lies in the future, a clock that went back).
+    Due-ness follows the last SUCCESS, not the clock hour, so a missed hour or a failed zone is caught by the next run.
+    """
+    run: list[Window] = []
+    skipped: list[tuple[Window, str]] = []
+    for window in windows:
+        last = last_success.get(window.zone_id) if window.component == "weather" and not force else None
+        age_hours = (now - last).total_seconds() / 3600 if last is not None else None
+        if age_hours is None or age_hours < 0 or age_hours >= interval_hours:
+            run.append(window)
+        else:
+            skipped.append((window, f"not due: last success {age_hours:.1f} h ago, interval {interval_hours} h"))
+    return run, skipped
+
+
 def chunks_for(window: Window, cfg: ZonesConfig, now: datetime) -> list:
     """The loader chunks for one window, from the existing planners (clipped to the window, never wider)."""
     if window.component == "prices":

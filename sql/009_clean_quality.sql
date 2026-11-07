@@ -20,7 +20,14 @@ CREATE TABLE IF NOT EXISTS clean.quality_flags (
     PRIMARY KEY (zone_id, utc_timestamp, column_name, rule),
     CONSTRAINT quality_flags_severity_ck CHECK (severity IN ('error', 'warning', 'info'))
 );
-CREATE INDEX IF NOT EXISTS quality_flags_rule_idx ON clean.quality_flags (rule, zone_id);
+-- Guarded by a catalog check so a run that changes nothing takes no lock on the table (a reader must never make an hourly run wait).
+DO $$
+BEGIN
+    IF to_regclass('clean.quality_flags_rule_idx') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS quality_flags_rule_idx ON clean.quality_flags (rule, zone_id);
+    END IF;
+END
+$$;
 CREATE TABLE IF NOT EXISTS clean.quality_flags_staging (LIKE clean.quality_flags INCLUDING ALL);
 
 -- One row per zone and hour that the Isolation Forest scored (all of its features present). Higher score = more unusual.

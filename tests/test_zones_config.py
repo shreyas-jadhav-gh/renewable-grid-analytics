@@ -360,6 +360,43 @@ def test_incremental_settings_are_read() -> None:
     assert (inc.lookback_prices, inc.lookback_quantities, inc.lookback_weather) == (3, 7, 10)
     assert inc.stale_lock_hours == 2
     assert (inc.day_ahead_expected_after_utc_hour, inc.actual_max_lag_hours, inc.weather_max_lag_days) == (16, 6, 1)
+    assert inc.weather_min_interval_hours == 20 and inc.freshness_overrides == ()
+
+
+def test_freshness_overrides_are_read(tmp_path: Path) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("      overrides: {}", "      overrides: {DK_1/load_actual: 9, DE/generation_actual/B16: 12}"), encoding="utf-8")
+    assert load_zones(f).global_.incremental.freshness_overrides == (("DK_1/load_actual", 9), ("DE/generation_actual/B16", 12))
+
+
+@pytest.mark.parametrize(
+    ("new", "match"),
+    [
+        ("{XX_9/load_actual: 9}", "not a series"),
+        ("{DK_1/bogus: 9}", "not a series"),
+        ("{DK_1/load_actual/B16: 9}", "not a series"),
+        ("{DK_1/generation_actual/B99: 9}", "not a series"),
+        ("{GB_GBN/prices: 9}", "not a series"),
+        ("{DK_1/load_actual: 0}", "overrides"),
+        ("{DK_1/load_actual: 241}", "overrides"),
+        ("{DK_1/load_actual: 1.5}", "overrides"),
+        ("[]", "must be a mapping"),
+    ],
+    ids=["unknown-zone", "unknown-measure", "psr-on-load", "unknown-psr", "api-false-zone", "zero-hours", "too-many-hours", "float-hours", "not-a-mapping"],
+)
+def test_bad_freshness_overrides_are_rejected(tmp_path: Path, new: str, match: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("      overrides: {}", f"      overrides: {new}"), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        load_zones(f)
+
+
+@pytest.mark.parametrize("value", ["0", "169", "'20'", "true", "2.5"])
+def test_bad_weather_interval_is_rejected(tmp_path: Path, value: str) -> None:
+    f = tmp_path / "zones.yaml"
+    f.write_text(_zones_text_with("    weather_min_interval_hours: 20\n", f"    weather_min_interval_hours: {value}\n"), encoding="utf-8")
+    with pytest.raises(ValueError, match="weather_min_interval_hours"):
+        load_zones(f)
 
 
 @pytest.mark.parametrize(

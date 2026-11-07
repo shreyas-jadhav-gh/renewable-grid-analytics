@@ -96,13 +96,21 @@ global:
   # the manual loaders. A run lock older than stale_lock_hours is reported and cleared.
   # freshness: when a series counts as 'behind' (day-ahead data = prices and forecasts; actual = load and
   # generation; weather = days behind its expected last hour).
+  # weather_min_interval_hours: weather (ERA5, about 6 days late) is fetched only when a zone's last successful
+  # weather fetch is at least this old; otherwise the run records it as skipped (not due), never as a failure.
+  # freshness.overrides: per-series limits in hours that replace the default for that series ("ZONE/measure" or
+  # "ZONE/generation_actual/B16"; measures: prices, weather, load_actual, load_forecast_da, generation_actual,
+  # generation_forecast_da). Defaults: actual = actual_max_lag_hours, weather = weather_max_lag_days * 24, day-ahead = 0
+  # extra hours. Empty on purpose: 14 usable runs (7 Nov 2026) gave no series that needs one (docs/data_dictionary.md).
   incremental:
     lookback_days: {prices: 3, quantities: 7, weather: 10}
     stale_lock_hours: 2
+    weather_min_interval_hours: 20
     freshness:
       day_ahead_expected_after_utc_hour: 16
       actual_max_lag_hours: 6
       weather_max_lag_days: 1
+      overrides: {}
   # Start of the last complete OPSD hour: OPSD is complete for hours whose start is <= this value.
   # Its final row (23:00 UTC) is only partly filled and has no prices.
   opsd_last_complete_utc: "2020-09-30T22:00:00Z"

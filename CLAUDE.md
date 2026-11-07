@@ -167,7 +167,14 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   `ops.freshness`; `sql/006_ops_schema_admin.sql` was run once by the admin: `psql -U postgres -d grid_analytics -f
   sql/006_ops_schema_admin.sql`; `sql/007` is applied by the pipeline); text log per run in `logs/` (git-ignored). Lock file
   `logs/run_incremental.lock` (stale after 2 h or dead pid, reported and cleared). Exit codes: 0 fine (series 'behind' =
-  status 'warning', still 0), 1 a chunk failed, 3 lock held, 4 ops schema missing. Trial 6 Nov 2026 (`dirty` tree): run 1
+  status 'warning', still 0), 1 the run crashed (status 'failed'), 3 lock held, 4 ops schema missing, **6 partial** (since 7 Nov 2026: some downloads
+  failed after their retries, status 'partial', message `partial: 12 of 40 chunks failed (5 of 12 groups)`; before that this was exit 1 / 'failed', runs 13 and 14).
+  **Weather is due-based** (7 Nov 2026): a zone is fetched only if its last successful weather fetch in `ops.run_items` is at least
+  `global.incremental.weather_min_interval_hours` (20) old, or never; otherwise its item is `skipped` ("not due"), never a failure, and a failed zone is retried next
+  hour. `--force-weather` overrides. Prices and quantities stay hourly. Per-series 'behind' limits: `global.incremental.freshness.overrides` (empty: the 14 usable runs of
+  6 Nov gave no series that needs one; `python -m pipelines.orchestration.freshness_history [--since/--until | --run-min/--run-max]` recomputes the numbers; section
+  10.2 of `docs/data_dictionary.md`). DK_1 actual generation B16/B18/B19 stops at 2026-11-04 07:45 UTC at the source: 'behind' in every run and status 'warning'
+  are expected until it recovers (data dictionary section 6). Trial 6 Nov 2026 (`dirty` tree): run 1
   added 1,920 price rows and 9,057 quantity rows (prices +480 per zone = 5 days), 0 weather, 669 revised values, 0 failed;
   run 2 (4 min later) added 0 price/weather rows and 13 quantity rows the source had just published, 17 revised values.
   Freshness: 34 ok, 3 absent (known), 3 behind: DK_1 actual generation B16/B18/B19 stops at 2026-11-04 07:45 UTC in the
@@ -229,19 +236,23 @@ Open-Meteo (micro-batch) ---/      (PostgreSQL grid_analytics: schemas raw, clea
   transaction, so a failed stage leaves the previous good table, with ONE exception that the log says out loud: the quality stage replaces `clean.quality_flags`
   and `clean.anomaly_scores` in two transactions, so a failure in between leaves new flags next to the previous scores (analytics is skipped; the next good run
   repairs it). Run log: `ops.runs` (new column `entry_point`: `run_incremental` or `run_pipeline`; `git_commit`, `git_dirty` as before) and the new table
-  `ops.run_stages` (`sql/011`): one row per stage per run, also for skipped stages (`seq`, `stage`, `status` running / ok / failed / skipped / abandoned, the stage's own
+  `ops.run_stages` (`sql/011`): one row per stage per run, also for skipped stages (`seq`, `stage`, `status` running / ok / partial / failed / skipped / abandoned, the stage's own
   `exit_code`, `started_at`, `finished_at`, `runtime_seconds`, `message`); ingestion detail stays in `ops.run_items` and `ops.freshness`. It is a new table because
   `run_items` is keyed by component and zone and has chunk counters. Exit codes of `run_pipeline`: 0 all stages ok (series 'behind' = status `warning`, still 0);
-  1 a stage failed, was refused (its own 3 or 5 stays in its stage row) or ingestion had failed chunks; 2 usage error; 3 the lock was held for the whole wait;
-  4 the `ops` schema is missing. Standalone commands keep their codes (`run_incremental` 0/1/3/4; clean, quality, analytics 0/1/3/5). `--dry-run` reads the database and
+  1 a stage failed, was refused (its own 3 or 5 stays in its stage row) or the run crashed (status `failed`); 2 usage error; 3 the lock was held for the whole wait;
+  4 the `ops` schema is missing; **6 partial** (every stage finished, but some downloads failed after their retries: the ingestion stage row is `partial` with its own
+  exit code 1, the run status `partial`; precedence failed > partial > warning > ok; `sql/012` allows the stage status, it is a no-op once applied). Standalone commands
+  keep their codes (`run_incremental` 0/1/3/4/6; clean, quality, analytics 0/1/3/5). **Readers must never make a run hang:** every startup DDL file is guarded by a catalog
+  check (no ACCESS EXCLUSIVE lock in steady state; `ALTER TABLE ... IF NOT EXISTS` still takes one) and `db.apply_sql_file` sets `lock_timeout` 30 s, so a blocked file fails
+  with a message naming it (`tests/test_ddl_no_lock.py`; data dictionary 10.3). Readers must not query the seven `*_staging` tables (TRUNCATE). `--dry-run` reads the database and
   the lock file and prints the plan (lock state, Spark directories it would delete, the ingestion windows, the stages); it writes, locks and deletes nothing. Real runs
   6 Nov 2026 (tree not yet committed, `git_dirty` true): run 10 took 12 min 35 s (ingestion 427.7 s, clean 149.5 s, quality 139.5 s, analytics 38.2 s), run 11 took
   11 min 23 s (453.9 / 98.6 / 101.2 / 29.0 s), both status `warning`, exit 0 (the 3 DK_1 actual-generation series behind at the source, 3 absent, 34 ok). Ingestion is
   56 and 66 percent of the two runs; the whole chain is longer than the 6 to 9 minutes estimated before the first run. After the plumbing change the standalone
   `python -m pipelines.processing.build_analytics` still worked (own lock, own Spark session, 46.9 s). Tests: `tests/test_run_pipeline.py` (fake stages, real run log on
-  TEMP tables), `tests/test_stage_lock_reuse.py`, `tests/test_housekeeping.py`. `tests/test_run_incremental.py::test_dry_run_prints_the_windows_and_touches_nothing` asserts that
-  the REAL lock file does not exist, so it fails if the scheduled run happens to hold the lock while the suite runs; run the suite again after the run ends.
-  The Task Scheduler task still runs `run_incremental` hourly at :26 until it is switched to `run_pipeline`; if a chain run overlaps it, one of them waits or exits 3.
+  TEMP tables), `tests/test_stage_lock_reuse.py`, `tests/test_housekeeping.py`. `tests/test_run_incremental.py::test_dry_run_prints_the_windows_and_touches_nothing` now points `LOCK_PATH` at
+  `tmp_path` (7 Nov 2026), so the suite no longer depends on whether a scheduled run holds the real lock.
+  The Task Scheduler task `\GridAnalytics\Incremental-Hourly` runs `run_pipeline` hourly at :26; do not start Spark, tests or the pipeline between :24 and :40 while it is enabled.
 - Database: create a dedicated login role for the pipeline (password in `.env`); do not use `postgres` in pipeline code.
 - Orchestration: Apache Airflow is the target, but it does not run natively on Windows (needs WSL2 or Docker).
   Fallback: a scheduled Python script via Windows Task Scheduler. Do not install Airflow without asking.

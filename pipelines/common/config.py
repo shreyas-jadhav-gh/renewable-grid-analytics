@@ -239,13 +239,20 @@ def _parse_incremental(value: Any) -> IncrementalConfig:
     Why strict: these numbers decide how much history an unattended run re-fetches and when a series
     counts as 'behind'; a typo must stop the run, not change it quietly.
     """
-    top = _exact_keys("global.incremental", value, {"lookback_days", "stale_lock_hours", "freshness"})
+    top = _exact_keys("global.incremental", value, {"lookback_days", "stale_lock_hours", "weather_min_interval_hours", "freshness"})
     look = _exact_keys("global.incremental.lookback_days", top["lookback_days"], {"prices", "quantities", "weather"})
     fresh = _exact_keys(
         "global.incremental.freshness", top["freshness"],
-        {"day_ahead_expected_after_utc_hour", "actual_max_lag_hours", "weather_max_lag_days"},
+        {"day_ahead_expected_after_utc_hour", "actual_max_lag_hours", "weather_max_lag_days", "overrides"},
     )
+    overrides = fresh["overrides"]
+    if not isinstance(overrides, dict):
+        raise ValueError(f"global.incremental.freshness.overrides must be a mapping (it may be empty), got {overrides!r}")
     return IncrementalConfig(
+        weather_min_interval_hours=_whole_number("weather_min_interval_hours", top["weather_min_interval_hours"], 1, 168),
+        freshness_overrides=tuple(
+            (str(key), _whole_number(f"freshness.overrides[{key!r}]", hours, 1, MAX_OVERRIDE_HOURS)) for key, hours in overrides.items()
+        ),
         lookback_prices=_whole_number("lookback_days.prices", look["prices"], 1, 60),
         lookback_quantities=_whole_number("lookback_days.quantities", look["quantities"], 1, 60),
         lookback_weather=_whole_number("lookback_days.weather", look["weather"], 1, 60),
@@ -254,6 +261,31 @@ def _parse_incremental(value: Any) -> IncrementalConfig:
         actual_max_lag_hours=_whole_number("freshness.actual_max_lag_hours", fresh["actual_max_lag_hours"], 1, 48),
         weather_max_lag_days=_whole_number("freshness.weather_max_lag_days", fresh["weather_max_lag_days"], 0, 10),
     )
+
+
+MAX_OVERRIDE_HOURS = 240
+_OVERRIDE_MEASURES = ("prices", "weather", "load_actual", "load_forecast_da", "generation_actual", "generation_forecast_da")
+
+
+def _check_freshness_overrides(overrides: tuple[tuple[str, int], ...], zones: tuple[Zone, ...]) -> None:
+    """Every override key must name a series that exists: 'ZONE/measure', or 'ZONE/generation_*/PSR' for one production type.
+
+    Why strict: a typo would silently leave the real series on its default limit while looking configured.
+    """
+    by_id = {z.id: z for z in zones}
+    for key, _ in overrides:
+        parts = key.split("/")
+        zone = by_id.get(parts[0])
+        ok = zone is not None and zone.api and 2 <= len(parts) <= 3 and parts[1] in _OVERRIDE_MEASURES
+        if ok and len(parts) == 3:
+            ok = parts[1].startswith("generation") and parts[2] in zone.psr_types
+        if ok and parts[1] == "weather":
+            ok = bool(zone.weather_points)
+        if not ok:
+            raise ValueError(
+                f"global.incremental.freshness.overrides: {key!r} is not a series. Use 'ZONE/measure' or 'ZONE/generation_actual/B16' "
+                f"with an api zone and a measure from {list(_OVERRIDE_MEASURES)}"
+            )
 
 
 SOLAR_TYPES = ("B16",)  # production types that count as solar in the clean layer
@@ -577,6 +609,9 @@ class IncrementalConfig:
     day_ahead_expected_after_utc_hour: int = 16  # from this UTC hour on, tomorrow's day-ahead data should exist
     actual_max_lag_hours: int = 6  # actual load / generation may trail 'now' by this much before it is 'behind'
     weather_max_lag_days: int = 1  # weather may trail its expected last hour by this many days
+    weather_min_interval_hours: int = 20  # weather is fetched again only when its last successful fetch is at least this old
+    # per-series 'behind' limits in hours, ("ZONE/series", hours) pairs; empty = every series uses its default. See freshness.py
+    freshness_overrides: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -657,5 +692,6 @@ def load_zones(path: Path | str | None = None) -> ZonesConfig:
         )
         for z in raw["zones"]
     )
+    _check_freshness_overrides(global_.incremental.freshness_overrides, zones)
     logger.info("Loaded %d zones from %s", len(zones), path)
     return ZonesConfig(global_=global_, zones=zones)

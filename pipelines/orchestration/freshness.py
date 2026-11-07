@@ -7,6 +7,8 @@ A series is 'behind' when its newest interval start is older than the threshold 
   of the Central European delivery day;
 - actual load and generation: newest interval start no older than `actual_max_lag_hours` before now;
 - weather: no older than `weather_max_lag_days` before the last hour the weather loader should have.
+Each default limit can be replaced per series in `global.incremental.freshness.overrides` (hours; see `override_hours`).
+The freshness of weather does not depend on how often it is fetched, only on how far the newest hour trails.
 A series that has never had a row is 'absent' (a known fact for some, e.g. IT_NORD wind offshore); it is listed but
 not counted as behind. 'Behind' is a warning, never a failure.
 """
@@ -48,7 +50,16 @@ class SeriesLatest:
     weather: Mapping[str, datetime | None]  # zone_id
 
 
-def _row(zone_id: str, series: str, latest: datetime | None, threshold: datetime) -> FreshnessRow:
+def override_hours(cfg: ZonesConfig, zone_id: str, series: str) -> int | None:
+    """The configured limit for one series, or None. The most specific key wins: 'ZONE/measure/PSR' over 'ZONE/measure'."""
+    table = dict(cfg.global_.incremental.freshness_overrides)
+    measure_key = f"{zone_id}/{series.split('/')[0]}"
+    return table.get(f"{zone_id}/{series}", table.get(measure_key))
+
+
+def _row(zone_id: str, series: str, latest: datetime | None, anchor: datetime, limit_hours: float) -> FreshnessRow:
+    """`anchor` is the moment the newest value should reach; it may trail it by `limit_hours` before the series is 'behind'."""
+    threshold = anchor - timedelta(hours=limit_hours)
     if latest is None:
         return FreshnessRow(zone_id, series, None, threshold, 0.0, "absent")
     behind = (threshold - latest).total_seconds() / 3600
@@ -65,22 +76,27 @@ def day_ahead_threshold(cfg: ZonesConfig, now: datetime) -> datetime:
 def compute_freshness(cfg: ZonesConfig, now: datetime, latest: SeriesLatest) -> list[FreshnessRow]:
     """One row per expected series of every zone with `api: true`."""
     inc = cfg.global_.incremental
-    day_ahead = day_ahead_threshold(cfg, now)
-    actual = now - timedelta(hours=inc.actual_max_lag_hours)
-    weather = default_end(cfg, now) - timedelta(hours=1) - timedelta(days=inc.weather_max_lag_days)
+    day_ahead = day_ahead_threshold(cfg, now)  # anchor with no extra allowance (its 3 h slack is built in)
+    weather = default_end(cfg, now) - timedelta(hours=1)
+    weather_default = inc.weather_max_lag_days * 24
     rows: list[FreshnessRow] = []
+
+    def limit(zone_id: str, series: str, default: float) -> float:
+        found = override_hours(cfg, zone_id, series)
+        return default if found is None else found
+
     for zone in cfg.zones:
         if not zone.api:
             continue
-        rows.append(_row(zone.id, "prices", latest.prices.get(zone.id), day_ahead))
+        rows.append(_row(zone.id, "prices", latest.prices.get(zone.id), day_ahead, limit(zone.id, "prices", 0)))
         for measure in (*LOAD_MEASURES, *GENERATION_MEASURES):
-            threshold = day_ahead if measure in DAY_AHEAD_MEASURES else actual
+            anchor, default = (day_ahead, 0) if measure in DAY_AHEAD_MEASURES else (now, inc.actual_max_lag_hours)
             psr_types = ("-",) if measure in LOAD_MEASURES else zone.psr_types
             for psr in psr_types:
                 name = measure if psr == "-" else f"{measure}/{psr}"
-                rows.append(_row(zone.id, name, latest.quantities.get((zone.id, measure, psr)), threshold))
+                rows.append(_row(zone.id, name, latest.quantities.get((zone.id, measure, psr)), anchor, limit(zone.id, name, default)))
         if zone.weather_points:
-            rows.append(_row(zone.id, "weather", latest.weather.get(zone.id), weather))
+            rows.append(_row(zone.id, "weather", latest.weather.get(zone.id), weather, limit(zone.id, "weather", weather_default)))
     return rows
 
 
