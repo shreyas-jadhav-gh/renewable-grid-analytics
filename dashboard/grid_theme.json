@@ -1,0 +1,10 @@
+{
+  "name": "Grid analytics zones",
+  "dataColors": ["#eb6834", "#2a78d6", "#e87ba4", "#1baf7a", "#eda100", "#6b6b6b", "#9a9a9a", "#c4c4c4"],
+  "background": "#FFFFFF",
+  "foreground": "#252423",
+  "tableAccent": "#2a78d6",
+  "good": "#1baf7a",
+  "neutral": "#eda100",
+  "bad": "#d64545"
+}
