@@ -3,7 +3,7 @@
 M.Tech (AIML) capstone for Data Engineering Essentials and Exploratory Data Analysis, Project ID 7 (Energy & Smart Grid
 Analytics, SDG 7), Symbiosis Institute of Technology, Pune. Final demo and viva: 19 Nov 2026.
 
-> **Team:** TODO (add team member names here; they are not recorded anywhere in this repo).
+> **Team:** Shreyas Jadhav.
 > **AI assistance:** the code, tests, notebooks and documentation of this project were written with the help of
 > Claude (Anthropic) through Claude Code. The project owner directed the work, ran the code and checked the results.
 
@@ -43,8 +43,8 @@ Open-Meteo (micro-batch) ---/            (PostgreSQL grid_analytics: schemas raw
 | Orchestration | `run_pipeline` runs ingestion, clean, quality and analytics in one process, under one lock, with one Spark session, and logs every run and stage in the `ops` schema. Windows Task Scheduler runs it hourly at :26 (task `\GridAnalytics\Incremental-Hourly`). | `pipelines/orchestration/`, `sql/006`, `sql/007`, `sql/011`, `sql/012` |
 
 Apache Airflow was the stated target but does not run natively on Windows, so the scheduler is a Windows Task
-Scheduler task. The task registration itself is not stored in this repo (TODO: add an export of the task if it is needed
-for reproduction). Design rules, locked decisions and the Windows/Spark problems met are in `CLAUDE.md`; field
+Scheduler task. Its exported definition and how to import and enable it are in `docs/scheduler/` (the task has been
+disabled since 14 Nov 2026). Design rules, locked decisions and the Windows/Spark problems met are in `CLAUDE.md`; field
 definitions are in `docs/data_dictionary.md`.
 
 ## 3. The 7-day unattended run
@@ -96,9 +96,11 @@ EUR/MWh (GB_GBN's currency is unconfirmed, so it is not compared). Complete year
    2025), while the mean price goes from 35.43 to 119.04, so part of the change is the price level. The German split in
    2018 shows no clear slope change (joint Wald p = 0.113).
    *Keeley check:* our slopes match Keeley et al. (2020) (wind -0.89 vs -0.88, solar -0.93 vs -0.93 EUR/MWh per GW), but
-   our total effect for DE 2015 to 2017 is -12.78 against their -9.64, outside the 5.0 to 10.13 range they cite. The notebook
-   traces the gap to our larger load-weighted wind and solar output (ENTSO-E data, other years), not to the slopes. This
-   is a plausibility check, not a replication.
+   our total effect for DE 2015 to 2017 is -12.78 against their -9.64, outside the 5.0 to 10.13 range they cite. Our total
+   effect is larger than theirs because of the load-weighted output, not the slopes: our load-weighted wind is 9.75 GW
+   against their 7.04 and our solar 4.39 GW against 3.71 (ours is 2015 to 2017 only, ENTSO-E data), and our slopes times their
+   load-weighted outputs give -9.73 (notebook 07, an illustration, not a result of either study). This is a plausibility
+   check, not a replication.
 8. **Price model (notebook 08, LightGBM, test years 2024 onwards).** Test MAE against the better of linear regression and
    same-hour-last-week: DK_1 -10.3%, DE -7.5%, IT_NORD +8.4%, NO_2 +1.8%. LightGBM beats both baselines in 2 of 4 zones; it
    does not in IT_NORD and NO_2, and that is reported as a result. SHAP explains the model, not the market.
@@ -136,7 +138,9 @@ pipelines/
 sql/               numbered DDL (001 to 012) and sql/queries/
 tests/             pytest suite (Spark tests are marked `spark` and skipped by default)
 notebooks/         01 and 02: OPSD exploration and API-vs-OPSD (pipeline phase)
-docs/              scope.md, data_dictionary.md (source of truth for fields), pipeline diagrams
+docs/              scope.md, data_dictionary.md (source of truth for fields), pipeline diagrams,
+                   scheduler/ (Task Scheduler export and import guide)
+env.example.txt    names-only template for the pipeline .env (to be renamed .env.example)
 analysis/          EDA, models, figures and dashboard (see section 8): notebooks/ 00 to 12,
                    figures/, dashboard/, dashboard_data/, src/, results/, EDA_PLAN.md
 CLAUDE.md          project rules and decisions for the pipeline (analysis/CLAUDE.md has its own)
@@ -153,9 +157,9 @@ You need Windows (the project was built on it), Python 3.12, Java 21, PostgreSQL
 2. **Database.** Create the database `grid_analytics`, then as admin run `sql/001_roles_and_schemas.sql` (it sets no
    password; follow its header to set the pipeline login's password yourself) and `sql/006_ops_schema_admin.sql`. The
    remaining DDL files are applied by the loaders and the pipeline (`CLAUDE.md` confirms this for `sql/007`; TODO: check the
-   order for `sql/002` to `005`). The variable names the code reads are in `pipelines/common/db.py` and the
-   loaders (we saw `ENTSOE_API_KEY`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_PASSWORD`; TODO: list the full `.env` template
-   without values).
+   order for `sql/002` to `005`). Create `.env` in the repo root from the names-only template `env.example.txt`
+   (`ENTSOE_API_KEY`, `PIPELINE_DB_USER`, `PIPELINE_DB_PASSWORD`; optional `DB_HOST`, `DB_PORT`, `DB_NAME`); the names come
+   from `pipelines/common/db.py` and `pipelines/ingestion/entsoe_client.py`. TODO: rename the template to `.env.example`.
 3. **Backfill.** Put the OPSD `time_series_60min_singleindex.csv` in `data/`, then run
    `python -m pipelines.ingestion.opsd_loader`, `entsoe_prices`, `entsoe_quantities` and `openmeteo_weather` (each has
    `--zone`, `--start`, `--end`). The ENTSO-E backfill made 576 requests in 82 minutes (`CLAUDE.md`).
@@ -164,10 +168,10 @@ You need Windows (the project was built on it), Python 3.12, Java 21, PostgreSQL
    Tests: `python -m pytest` (add `-m spark` for the slow Spark tests; avoid :24 to :40 past the hour if the scheduled task
    is enabled).
 5. **Analysis.** The notebooks in `analysis/notebooks/` run in numeric order against a read-only database login (settings
-   from `.env` through python-dotenv in `analysis/src/db.py`). There is **no requirements file for `analysis/` yet** (TODO:
-   freeze one from its venv; the notebooks show pandas 3.0.6, numpy 2.5.3, matplotlib 3.11.2, SQLAlchemy 2.1.8 and
-   `arch` 8.0.0, and use LightGBM and statsmodels). Five helper scripts in `analysis/` (`check_db.py` and others) load
-   `C:\EDA_DEE_Project\analysis\.env` by absolute path, which only works on the author's machine.
+   from `.env` through python-dotenv in `analysis/src/db.py`). Use a separate venv for it and install
+   `analysis/requirements.txt` (pinned, for example pandas 3.0.6, LightGBM 4.7.0, statsmodels 0.15.0, `arch` 8.0.0). Copy
+   `analysis/.env.example` to `analysis/.env` and fill in the read-only login (`PGHOST`, `PGDATABASE`, `PGUSER`,
+   `PGPASSWORD`). The pipeline's own `.env` is a different file with different names (step 2).
    The notebooks' numbers belong to one database snapshot, so a fresh backfill gives close but not identical values.
 
 ## 8. Working on `analysis/` (how edits flow)
@@ -187,7 +191,7 @@ and then merge it there. Commit or stash the analysis repo first, since only com
 
 | Source | Used for | Terms (as recorded in `docs/data_dictionary.md` section 9) |
 |---|---|---|
-| [ENTSO-E Transparency Platform](https://transparency.entsoe.eu/), REST API via `entsoe-py` | prices, actual load and generation, day-ahead forecasts | Free of charge under Regulation (EU) No 543/2013. Reuse terms have varied over time, so the current Terms and Conditions must be read and cited. TODO: cite them. |
+| [ENTSO-E Transparency Platform](https://transparency.entsoe.eu/), REST API via `entsoe-py` | prices, actual load and generation, day-ahead forecasts | Free of charge under Regulation (EU) No 543/2013. The Terms and Conditions are published on the platform (https://transparency.entsoe.eu/); reuse terms have varied over time, so read the current version before reuse. |
 | [Open Power System Data (OPSD)](https://open-power-system-data.org/), hourly time series | 2015 to Sep 2020 validation, and the only source for GB_GBN | OPSD notes that most of its source data is not under an open licence. Raw data files are not in version control. |
 | [Open-Meteo](https://open-meteo.com/) Historical Weather API, model ERA5 | temperature, wind speed, radiation, cloud, precipitation | CC BY 4.0. Credit line: Weather data by Open-Meteo.com, CC BY 4.0; "Generated using Copernicus Climate Change Service information 2022." Our use changes the data (aligned and averaged). Reference: Hersbach et al. (2023), ERA5 hourly data on single levels, https://doi.org/10.24381/cds.adbb2d47. |
 
