@@ -1,2 +1,195 @@
-# renewable-grid-analytics
-Renewable Grid Integration and Price Volatility Analytics
+# Renewable Grid Integration and Price Volatility Analytics
+
+M.Tech (AIML) capstone for Data Engineering Essentials and Exploratory Data Analysis, Project ID 7 (Energy & Smart Grid
+Analytics, SDG 7), Symbiosis Institute of Technology, Pune. Final demo and viva: 19 Nov 2026.
+
+> **Team:** TODO (add team member names here; they are not recorded anywhere in this repo).
+> **AI assistance:** the code, tests, notebooks and documentation of this project were written with the help of
+> Claude (Anthropic) through Claude Code. The project owner directed the work, ran the code and checked the results.
+
+## 1. The problem
+
+Wind and solar output follows the weather, not demand. This project asks how that variable output relates to
+electricity price level, price volatility, negative-price hours and the market value of wind and solar in Europe.
+Prices are set per bidding zone, so the unit of analysis is the zone. Zones are listed in `config/zones.yaml`;
+`docs/scope.md` has the full framing.
+
+| Zone | Mix | Role |
+|---|---|---|
+| DK_1 | very wind-heavy | core |
+| DE (DE-AT-LU until 2018-09-30 21:00 UTC, DE-LU after) | wind, solar, coal | core |
+| IT_NORD | solar and gas | core |
+| NO_2 | hydro (contrast) | core |
+| GB_GBN | offshore wind, gas | comparison, 2015 to Sep 2020 only |
+
+Two deliverables: (a) an automated pipeline that turns public data into one quality-checked hourly table per zone,
+and (b) an analysis of seven questions on top of that table. We report associations, not causes.
+
+## 2. Architecture
+
+```
+OPSD CSV (batch, once) ----\
+ENTSO-E API (micro-batch) ---> raw -> Spark cleaning -> clean -> quality checks -> analytics -> EDA, ML, Power BI
+Open-Meteo (micro-batch) ---/            (PostgreSQL grid_analytics: schemas raw, clean, analytics, ops)
+```
+
+| Layer | What it does | Code |
+|---|---|---|
+| Ingestion | OPSD CSV once; ENTSO-E day-ahead prices, actual load and generation, day-ahead forecasts; Open-Meteo ERA5 weather at 3 proxy points per zone. Retries, throttling, raw kept as published. | `pipelines/ingestion/` |
+| Raw | Tables as received (`raw.*`). | `sql/002` to `sql/005` |
+| Clean (part A) | PySpark in local mode: one row per zone and hour, UTC `timestamptz`, 15-minute prices averaged to hourly, gaps of up to 2 hours interpolated and flagged (`*_filled`). | `pipelines/processing/clean_zone_hourly.py`, `sql/008` |
+| Quality (part B) | Rule flags (impossible, suspicious, informational) and an Isolation Forest score per zone. Suspect data is flagged, never deleted. A report per run. | `pipelines/quality/run_quality.py`, `sql/009` |
+| Analytics (part C) | Spark SQL: hourly, daily, monthly and yearly tables with residual load, VRE share, negative-price flags, volatility and value factors. Days, months and years are local. | `pipelines/processing/build_analytics.py`, `sql/010` |
+| Orchestration | `run_pipeline` runs ingestion, clean, quality and analytics in one process, under one lock, with one Spark session, and logs every run and stage in the `ops` schema. Windows Task Scheduler runs it hourly at :26 (task `\GridAnalytics\Incremental-Hourly`). | `pipelines/orchestration/`, `sql/006`, `sql/007`, `sql/011`, `sql/012` |
+
+Apache Airflow was the stated target but does not run natively on Windows, so the scheduler is a Windows Task
+Scheduler task. The task registration itself is not stored in this repo (TODO: add an export of the task if it is needed
+for reproduction). Design rules, locked decisions and the Windows/Spark problems met are in `CLAUDE.md`; field
+definitions are in `docs/data_dictionary.md`.
+
+## 3. The 7-day unattended run
+
+The pipeline was frozen at tag `freeze-2026-11-07` (commit `060744a`) and ran hourly from 7 Nov 2026 12:26 IST to 14 Nov
+2026 11:26 IST. Source: `analysis/notebooks/12_seven_day_run.ipynb` (reads the `ops` tables; run 187 was the last).
+
+- **Coverage:** 168 hourly slots; 166 runs started (98.8%); 165 of them finished (98.2%); 2 slots missed.
+- **Status of the 166 runs:** 152 `warning`, 13 `partial`, 1 `abandoned`, **0 `failed`**, 0 plain `ok`. `warning` means
+  every download worked but at least one series was behind its freshness limit. Every run had at least 3 such series, the
+  DK_1 actual-generation series that stopped at the ENTSO-E source on 4 Nov (`CLAUDE.md`); without them, 100 of 165 runs
+  with freshness rows had none behind.
+- **The 13 partial runs (130 failed chunks in all):**
+  - 6 runs (65, 66, 67, 168, 173, 183) had network errors: 122 `ConnectionError` and 1 `ConnectTimeout` chunks. In 4 of them
+    (65, 66, 67, 183) every download failed (28 of 28 chunks) and all stages still finished.
+  - 7 runs (42, 104, 105, 139, 176, 181, 184) lost one chunk each to the consumption-series guard on IT_NORD quantities
+    (a deliberate check that fails a chunk rather than store a suspicious answer).
+  - All 43 failed groups were followed by a clean run of the same group (median 1 run later, at most 3), and every failed
+    series ended `ok`, known-absent or in the DK_1 source stall.
+- **The 2 missed slots and the abandoned run** (causes from the project owner's checks of the Windows event log, not from
+  the database): the laptop restarted during run 75 (9 Nov); it slept 16:15 to 17:22 IST on 10 Nov; it was on battery on
+  12 Nov 15:39 to 16:33 IST (cause not logged).
+- **Timing (165 finished runs):** whole run median 7.0 minutes, 90th percentile 11.7, maximum 21.6.
+- All 166 runs used commit `060744a` with a clean working tree.
+
+## 4. Main analysis findings
+
+All numbers are from the saved outputs of the notebooks named, computed on one frozen database snapshot
+(`analytics.built_at` max 2026-11-14 08:02 UTC). They are associations, not causal effects. Prices are day-ahead,
+EUR/MWh (GB_GBN's currency is unconfirmed, so it is not compared). Complete years 2015 to 2025 unless stated.
+
+1. **Share of wind and solar (notebook 01).** Energy-weighted share of load, 2015 to 2025: DK_1 0.566 to 0.793,
+   DE 0.227 to 0.444, IT_NORD 0.044 to 0.083, NO_2 0.022 to 0.104. Hydro is not in the data, so NO_2 is understated.
+2. **Price distributions (notebook 02).** In all four core zones the highest yearly mean price is 2022: DK_1 219.0
+   (6.75 times its 2015 to 2019 mean), DE 235.4 (6.64), IT_NORD 307.8 (5.88), NO_2 211.3 (6.76). Negative-price hours
+   2015 to 2025: DK_1 1,808, DE 2,538, NO_2 426, IT_NORD 0. The 2021 to 22 gas crisis confounds before/after readings.
+3. **Price against residual load (notebook 03).** DE Spearman rho 0.644 with price demeaned by zone-year (0.263 on raw
+   price), 0.296 to 0.562 across the 10 share bands.
+4. **Negative prices (notebook 04).** In DE, 25.0% of hours in the lowest residual-load decile (within zone-year) have a
+   negative price against a 2.6% base rate (lift 9.5); 95% of DE negative hours fall in that decile; 61% fall on a weekend
+   (29% of hours are weekend); 83% fall between 03:00 and 16:59 local time. DE has 28 deep-negative (<= -100) hours, DK_1 8.
+5. **Volatility (notebook 05).** Year-demeaned Spearman rho of daily volatility with daily share: DE +0.142, DK_1 -0.076,
+   IT_NORD -0.055, NO_2 -0.027. There is no consistent rise of volatility with share across the zones.
+6. **Value factors (notebook 06).** Change in value factor per +10 percentage points of technology share: wind -0.050
+   (4 zones, 37 zone-years), solar -0.449 (3 zones, 27 zone-years). The wind estimate is not robust: across the
+   sensitivities it runs from -0.067 to +0.035; the solar estimate stays between -0.461 and -0.392.
+7. **Change after 2020 and the 2018 German split (notebook 07).** Equal pre/post slopes are rejected in 4 of 4 zones.
+   For DE the load-weighted total effect of wind and solar goes from -16.17 EUR/MWh (2015 to 2019) to -80.43 (2021 to
+   2025), while the mean price goes from 35.43 to 119.04, so part of the change is the price level. The German split in
+   2018 shows no clear slope change (joint Wald p = 0.113).
+   *Keeley check:* our slopes match Keeley et al. (2020) (wind -0.89 vs -0.88, solar -0.93 vs -0.93 EUR/MWh per GW), but
+   our total effect for DE 2015 to 2017 is -12.78 against their -9.64, outside the 5.0 to 10.13 range they cite. The notebook
+   traces the gap to our larger load-weighted wind and solar output (ENTSO-E data, other years), not to the slopes. This
+   is a plausibility check, not a replication.
+8. **Price model (notebook 08, LightGBM, test years 2024 onwards).** Test MAE against the better of linear regression and
+   same-hour-last-week: DK_1 -10.3%, DE -7.5%, IT_NORD +8.4%, NO_2 +1.8%. LightGBM beats both baselines in 2 of 4 zones; it
+   does not in IT_NORD and NO_2, and that is reported as a result. SHAP explains the model, not the market.
+9. **Forecast robustness (notebook 09).** With day-ahead forecasts instead of actuals, 11 of 11 main-model slopes keep their
+   sign and the regime change is still rejected in 4 of 4 zones.
+10. **Negative-price classifier (notebook 10, stretch).** Test PR-AUC for LightGBM against the best simple rule: DK_1 0.349
+    vs 0.133, DE 0.697 vs 0.687 (a margin the notebook calls within noise), NO_2 0.016 vs 0.057 (exploratory: 10 negative
+    hours in the training years; it does not beat the baseline).
+11. **GARCH (notebook 11, stretch).** DE persistence 0.913 before 2020 and 0.999 from 2021; 5 of 6 fits carry a warning flag
+    (small sample, near unit root or parameter at a bound), so the post-2021 half-lives are unreliable.
+
+Figures are in `analysis/figures/`, named after the notebook that made them.
+
+## 5. Dashboard
+
+`analysis/dashboard/grid_dashboard.pbix` is a three-page Power BI report: **Pipeline health**, **Market KPIs**, and
+**Drivers and model**. Pages 1 and 2 are built from the queries in `analysis/dashboard/page1_queries.sql` and
+`page2_queries.sql` against the PostgreSQL analytics and ops tables; page 3 uses the CSV extracts in
+`analysis/dashboard_data/` (written by the notebooks, because SHAP results are not stored in the database).
+`analysis/EDA_PLAN.md` section 5 states the report connects with a read-only login in import mode and stores no password
+in the file; the `.pbix` data model is compressed, so this was not re-verified by reading the file. Open the file and
+check *Transform data > Data source settings* before sharing it. Weather data by [Open-Meteo.com](https://open-meteo.com/),
+CC BY 4.0 (see section 9).
+
+## 6. Repository map
+
+```
+config/            zones.yaml: zones, weather points, thresholds (no zone is hard-coded)
+pipelines/
+  ingestion/       OPSD, ENTSO-E and Open-Meteo loaders
+  processing/      Spark clean build, quality rules, analytics build
+  quality/         quality run, Isolation Forest, read-only verification scripts
+  orchestration/   run_pipeline, run_incremental, lock, run log, freshness
+  common/          config, database, Spark session, guards
+sql/               numbered DDL (001 to 012) and sql/queries/
+tests/             pytest suite (Spark tests are marked `spark` and skipped by default)
+notebooks/         01 and 02: OPSD exploration and API-vs-OPSD (pipeline phase)
+docs/              scope.md, data_dictionary.md (source of truth for fields), pipeline diagrams
+analysis/          EDA, models, figures and dashboard (see section 8): notebooks/ 00 to 12,
+                   figures/, dashboard/, dashboard_data/, src/, results/, EDA_PLAN.md
+CLAUDE.md          project rules and decisions for the pipeline (analysis/CLAUDE.md has its own)
+data/, logs/, jars/, .env, .venv/   git-ignored
+```
+
+## 7. How to reproduce
+
+You need Windows (the project was built on it), Python 3.12, Java 21, PostgreSQL 18 and an ENTSO-E API key.
+`.env` is never committed; keep your own, and never paste its content anywhere.
+
+1. **Python and Spark.** Create a venv, then `pip install -r requirements.txt` (PySpark 4.1.4 is pinned; `requirements-dev.txt`
+   adds pytest). Fetch the JDBC driver once: `python -m pipelines.common.spark fetch-jdbc`.
+2. **Database.** Create the database `grid_analytics`, then as admin run `sql/001_roles_and_schemas.sql` (it sets no
+   password; follow its header to set the pipeline login's password yourself) and `sql/006_ops_schema_admin.sql`. The
+   remaining DDL files are applied by the loaders and the pipeline (`CLAUDE.md` confirms this for `sql/007`; TODO: check the
+   order for `sql/002` to `005`). The variable names the code reads are in `pipelines/common/db.py` and the
+   loaders (we saw `ENTSOE_API_KEY`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_PASSWORD`; TODO: list the full `.env` template
+   without values).
+3. **Backfill.** Put the OPSD `time_series_60min_singleindex.csv` in `data/`, then run
+   `python -m pipelines.ingestion.opsd_loader`, `entsoe_prices`, `entsoe_quantities` and `openmeteo_weather` (each has
+   `--zone`, `--start`, `--end`). The ENTSO-E backfill made 576 requests in 82 minutes (`CLAUDE.md`).
+4. **Pipeline.** `python -m pipelines.orchestration.run_pipeline [--dry-run]` runs all four stages. The stages also run
+   alone: `pipelines.processing.clean_zone_hourly`, `pipelines.quality.run_quality`, `pipelines.processing.build_analytics`.
+   Tests: `python -m pytest` (add `-m spark` for the slow Spark tests; avoid :24 to :40 past the hour if the scheduled task
+   is enabled).
+5. **Analysis.** The notebooks in `analysis/notebooks/` run in numeric order against a read-only database login (settings
+   from `.env` through python-dotenv in `analysis/src/db.py`). There is **no requirements file for `analysis/` yet** (TODO:
+   freeze one from its venv; the notebooks show pandas 3.0.6, numpy 2.5.3, matplotlib 3.11.2, SQLAlchemy 2.1.8 and
+   `arch` 8.0.0, and use LightGBM and statsmodels). Five helper scripts in `analysis/` (`check_db.py` and others) load
+   `C:\EDA_DEE_Project\analysis\.env` by absolute path, which only works on the author's machine.
+   The notebooks' numbers belong to one database snapshot, so a fresh backfill gives close but not identical values.
+
+## 8. Working on `analysis/` (how edits flow)
+
+`analysis/` is a copy of the separate analysis repository, brought in with `git subtree add` (history kept). The
+author keeps editing in `C:\EDA_DEE_Project\analysis` (its own repo and private GitHub remote) and brings changes here with
+
+```
+git subtree pull --prefix=analysis C:/EDA_DEE_Project/analysis main
+```
+
+Do not edit files under `analysis/` directly in this repo, or the two copies diverge and the next pull conflicts. If a
+fix is made here by accident, send it back with `git subtree push --prefix=analysis C:/EDA_DEE_Project/analysis <branch>`
+and then merge it there. Commit or stash the analysis repo first, since only committed work is pulled.
+
+## 9. Data sources, licences and terms
+
+| Source | Used for | Terms (as recorded in `docs/data_dictionary.md` section 9) |
+|---|---|---|
+| [ENTSO-E Transparency Platform](https://transparency.entsoe.eu/), REST API via `entsoe-py` | prices, actual load and generation, day-ahead forecasts | Free of charge under Regulation (EU) No 543/2013. Reuse terms have varied over time, so the current Terms and Conditions must be read and cited. TODO: cite them. |
+| [Open Power System Data (OPSD)](https://open-power-system-data.org/), hourly time series | 2015 to Sep 2020 validation, and the only source for GB_GBN | OPSD notes that most of its source data is not under an open licence. Raw data files are not in version control. |
+| [Open-Meteo](https://open-meteo.com/) Historical Weather API, model ERA5 | temperature, wind speed, radiation, cloud, precipitation | CC BY 4.0. Credit line: Weather data by Open-Meteo.com, CC BY 4.0; "Generated using Copernicus Climate Change Service information 2022." Our use changes the data (aligned and averaged). Reference: Hersbach et al. (2023), ERA5 hourly data on single levels, https://doi.org/10.24381/cds.adbb2d47. |
+
+`analysis/figures/` and `analysis/dashboard_data/` hold derived aggregates only, no raw ENTSO-E or OPSD files. If this
+repository becomes public, re-check the ENTSO-E and OPSD terms first.
