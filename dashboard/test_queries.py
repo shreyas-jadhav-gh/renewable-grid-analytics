@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 import sqlalchemy as sa
 import pandas as pd
 
-load_dotenv(r"C:\EDA_DEE_Project\analysis\.env")
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 engine = sa.create_engine("postgresql+psycopg://")
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
 parts = re.split(r"^-- name: *(\S+) *$", text, flags=re.M)
