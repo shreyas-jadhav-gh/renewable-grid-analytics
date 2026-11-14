@@ -1,25 +1,25 @@
 zone,model,split,n_rows,mae,rmse,r2,price_level_mae,mae_pct_of_mean_abs_price,raw_price_lag_mae,lgbm_best_iteration,lgbm_num_leaves,lgbm_min_child_samples,lgbm_feature_fraction,lgbm_lambda_l2,seed,target,train_years,tune_year,test_years,snapshot_built_at
-DK_1,LightGBM,tune,8760,26.5326,35.8219,0.385109,26.5326,30.2836,,47,63,200,0.6,10,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DK_1,Linear regression,tune,8760,28.512,37.3715,0.330761,28.512,32.5429,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DK_1,Same hour last week,tune,8760,41.1832,59.1321,-0.67551,41.1832,47.0055,38.5777,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DK_1,LightGBM,test,24727,30.1785,42.8406,0.33644,30.1785,34.6604,,47,63,200,0.6,10,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DK_1,Linear regression,test,24727,33.6606,46.5028,0.218145,33.6606,38.6596,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DK_1,Same hour last week,test,24727,39.4637,58.8975,-0.254188,39.4637,45.3245,39.9982,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DE,LightGBM,tune,8760,22.0243,29.5456,0.567415,22.0243,22.9277,,33,63,200,0.6,0,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DE,Linear regression,tune,8760,24.7722,30.9229,0.526145,24.7722,25.7884,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DE,Same hour last week,tune,8760,36.253,54.2292,-0.457309,36.253,37.7401,33.6433,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DE,LightGBM,test,24996,25.8173,39.0635,0.487972,25.8173,27.0859,,33,63,200,0.6,0,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DE,Linear regression,test,24996,27.9939,40.2509,0.456371,27.9939,29.3694,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-DE,Same hour last week,test,24996,35.7829,56.239,-0.0612741,35.7829,37.5411,35.9107,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-IT_NORD,LightGBM,tune,8760,15.4312,21.4307,0.429339,15.4312,12.0764,,26,63,200,0.6,10,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-IT_NORD,Linear regression,tune,8760,14.1962,20.1907,0.493466,14.1962,11.1099,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-IT_NORD,Same hour last week,tune,8760,20.1118,30.9244,-0.188252,20.1118,15.7395,17.7767,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-IT_NORD,LightGBM,test,24996,14.7036,20.3159,0.472758,14.7036,11.7335,,26,63,200,0.6,10,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-IT_NORD,Linear regression,test,24996,13.5477,18.912,0.543111,13.5477,10.811,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-IT_NORD,Same hour last week,test,24996,16.032,23.2176,0.311395,16.032,12.7935,15.6578,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-NO_2,LightGBM,tune,8760,19.0827,25.7204,0.199806,19.0827,23.977,,65,31,200,0.6,0,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-NO_2,Linear regression,tune,8760,19.326,25.778,0.196221,19.326,24.2828,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-NO_2,Same hour last week,tune,8760,27.0097,39.8268,-0.918624,27.0097,33.9371,23.5151,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-NO_2,LightGBM,test,24996,19.4345,30.3228,0.144558,19.4345,26.1897,,65,31,200,0.6,0,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-NO_2,Linear regression,test,24996,19.0825,30.2139,0.150693,19.0825,25.7152,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
-NO_2,Same hour last week,test,24996,24.2166,40.2423,-0.506662,24.2166,32.6339,24.2846,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-07T12:04:15.965308+00:00
+DK_1,LightGBM,tune,8760,26.5326,35.8219,0.385109,26.5326,30.2836,,47,63,200,0.6,10,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DK_1,Linear regression,tune,8760,28.512,37.3715,0.330761,28.512,32.5429,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DK_1,Same hour last week,tune,8760,41.1832,59.1321,-0.67551,41.1832,47.0055,38.5777,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DK_1,LightGBM,test,24727,30.1748,42.8374,0.336523,30.1748,34.6562,,47,63,200,0.6,10,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DK_1,Linear regression,test,24727,33.658,46.5015,0.218167,33.658,38.6566,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DK_1,Same hour last week,test,24727,39.4691,58.9074,-0.254644,39.4691,45.3307,39.9982,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DE,LightGBM,tune,8760,22.0243,29.5456,0.567415,22.0243,22.9277,,33,63,200,0.6,0,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DE,Linear regression,tune,8760,24.7722,30.9229,0.526145,24.7722,25.7884,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DE,Same hour last week,tune,8760,36.253,54.2292,-0.457309,36.253,37.7401,33.6433,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DE,LightGBM,test,25160,26.0779,39.5186,0.483429,26.0779,27.0428,,33,63,200,0.6,0,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DE,Linear regression,test,25160,28.1843,40.5747,0.455448,28.1843,29.2272,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+DE,Same hour last week,test,25160,36.0388,56.5833,-0.0590206,36.0388,37.3723,36.1385,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+IT_NORD,LightGBM,tune,8760,15.4312,21.4307,0.429339,15.4312,12.0764,,26,63,200,0.6,10,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+IT_NORD,Linear regression,tune,8760,14.1962,20.1907,0.493466,14.1962,11.1099,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+IT_NORD,Same hour last week,tune,8760,20.1118,30.9244,-0.188252,20.1118,15.7395,17.7767,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+IT_NORD,LightGBM,test,25160,14.8781,20.6021,0.469466,14.8781,11.7827,,26,63,200,0.6,10,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+IT_NORD,Linear regression,test,25160,13.7274,19.251,0.536768,13.7274,10.8715,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+IT_NORD,Same hour last week,test,25160,16.1576,23.4053,0.315268,16.1576,12.796,15.7972,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+NO_2,LightGBM,tune,8760,19.0827,25.7204,0.199806,19.0827,23.977,,65,31,200,0.6,0,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+NO_2,Linear regression,tune,8760,19.326,25.778,0.196221,19.326,24.2828,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+NO_2,Same hour last week,tune,8760,27.0097,39.8268,-0.918624,27.0097,33.9371,23.5151,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+NO_2,LightGBM,test,25160,19.5955,30.5794,0.143005,19.5955,26.0808,,65,31,200,0.6,0,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+NO_2,Linear regression,test,25160,19.2418,30.4484,0.150334,19.2418,25.61,,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
+NO_2,Same hour last week,test,25160,24.3428,40.3833,-0.494593,24.3428,32.3992,24.3858,,,,,,42,price minus zone-month mean,2015-2022,2023,2024 to latest,2026-11-14T08:02:15.951334+00:00
