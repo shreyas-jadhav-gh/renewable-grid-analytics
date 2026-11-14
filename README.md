@@ -170,9 +170,12 @@ You need Windows (the project was built on it), Python 3.12, Java 21, PostgreSQL
       `004` and `005` by the ENTSO-E price, ENTSO-E quantity and weather loaders, and again at the start of every
       `run_pipeline` / `run_incremental` run; `sql/007`, `011` and `012` (the `ops` tables) at the start of those two commands;
       `sql/008` by the clean build, `sql/009` by the quality run and `sql/010` by the analytics build.
-   6. *Not applied by the code:* the files in `sql/queries/`.
-   The read-only login `grid_reader`, used by the analysis notebooks and the dashboard, is created by no file in this
-   repo; how it was set up is not recorded here.
+   6. *Admin (`postgres`), by hand, after the first pipeline run has created the tables:*
+      `psql -U postgres -d grid_analytics -f sql/013_grid_reader.sql` creates the read-only login `grid_reader`
+      (used by the analysis notebooks and the dashboard) with SELECT on an explicit list of tables and views, and
+      never on the `*_staging` tables. It sets no password: on a fresh database run `\password grid_reader` in psql yourself (not needed when re-running it
+      on an existing role).
+   7. *Not applied by the code:* the files in `sql/queries/`.
 3. **Backfill.** Put the OPSD `time_series_60min_singleindex.csv` in `data/`, then run
    `python -m pipelines.ingestion.opsd_loader`, `entsoe_prices`, `entsoe_quantities` and `openmeteo_weather` (each has
    `--zone`, `--start`, `--end`). The ENTSO-E backfill made 576 requests in 82 minutes (`CLAUDE.md`).
