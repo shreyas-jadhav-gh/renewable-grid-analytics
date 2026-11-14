@@ -1,10 +1,12 @@
 # check_db.py - read-only connection test for the analysis folder
+from pathlib import Path
+
 from dotenv import load_dotenv
 import sqlalchemy as sa
 import pandas as pd
 import numpy, sklearn, lightgbm, statsmodels, matplotlib
 
-load_dotenv(r"C:\EDA_DEE_Project\analysis\.env")
+load_dotenv(Path(__file__).resolve().parent / ".env")
 engine = sa.create_engine("postgresql+psycopg://")
 
 print("pandas", pd.__version__, "| numpy", numpy.__version__, "| scikit-learn", sklearn.__version__,
