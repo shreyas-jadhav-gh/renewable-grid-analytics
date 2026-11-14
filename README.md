@@ -140,7 +140,7 @@ tests/             pytest suite (Spark tests are marked `spark` and skipped by d
 notebooks/         01 and 02: OPSD exploration and API-vs-OPSD (pipeline phase)
 docs/              scope.md, data_dictionary.md (source of truth for fields), pipeline diagrams,
                    scheduler/ (Task Scheduler export and import guide)
-env.example.txt    names-only template for the pipeline .env (to be renamed .env.example)
+.env.example       names-only template for the pipeline .env (analysis/.env.example is the analysis one)
 analysis/          EDA, models, figures and dashboard (see section 8): notebooks/ 00 to 12,
                    figures/, dashboard/, dashboard_data/, src/, results/, EDA_PLAN.md
 CLAUDE.md          project rules and decisions for the pipeline (analysis/CLAUDE.md has its own)
@@ -154,12 +154,25 @@ You need Windows (the project was built on it), Python 3.12, Java 21, PostgreSQL
 
 1. **Python and Spark.** Create a venv, then `pip install -r requirements.txt` (PySpark 4.1.4 is pinned; `requirements-dev.txt`
    adds pytest). Fetch the JDBC driver once: `python -m pipelines.common.spark fetch-jdbc`.
-2. **Database.** Create the database `grid_analytics`, then as admin run `sql/001_roles_and_schemas.sql` (it sets no
-   password; follow its header to set the pipeline login's password yourself) and `sql/006_ops_schema_admin.sql`. The
-   remaining DDL files are applied by the loaders and the pipeline (`CLAUDE.md` confirms this for `sql/007`; TODO: check the
-   order for `sql/002` to `005`). Create `.env` in the repo root from the names-only template `env.example.txt`
-   (`ENTSOE_API_KEY`, `PIPELINE_DB_USER`, `PIPELINE_DB_PASSWORD`; optional `DB_HOST`, `DB_PORT`, `DB_NAME`); the names come
-   from `pipelines/common/db.py` and `pipelines/ingestion/entsoe_client.py`. TODO: rename the template to `.env.example`.
+2. **Database setup, in this order.** Only three steps are manual; everything else is applied by the code. Each SQL file's
+   header says which role applies it.
+   1. *Admin (`postgres`), by hand:* create the database `grid_analytics`. No SQL file or script in this repo does this.
+   2. *Admin, by hand:* `psql -U postgres -d grid_analytics -f sql/001_roles_and_schemas.sql` creates the login role
+      `grid_pipeline` and the schemas `raw`, `clean` and `analytics`, all owned by that role. It sets no password: run
+      `\password grid_pipeline` in psql yourself.
+   3. *Admin, by hand:* `psql -U postgres -d grid_analytics -f sql/006_ops_schema_admin.sql` creates the schema `ops`
+      (owned by `grid_pipeline`, which has no CREATE right on the database). `run_pipeline` and `run_incremental` stop with
+      exit code 4 until this is done.
+   4. *Create `.env`* in the repo root from the names-only template `.env.example` (`ENTSOE_API_KEY`, `PIPELINE_DB_USER`,
+      `PIPELINE_DB_PASSWORD`; optional `DB_HOST`, `DB_PORT`, `DB_NAME`). The names come from `pipelines/common/db.py` and
+      `pipelines/ingestion/entsoe_client.py`.
+   5. *Automatic, as `grid_pipeline`* (through `db.apply_sql_file`, safe to re-run): `sql/002` by the OPSD loader; `sql/003`,
+      `004` and `005` by the ENTSO-E price, ENTSO-E quantity and weather loaders, and again at the start of every
+      `run_pipeline` / `run_incremental` run; `sql/007`, `011` and `012` (the `ops` tables) at the start of those two commands;
+      `sql/008` by the clean build, `sql/009` by the quality run and `sql/010` by the analytics build.
+   6. *Not applied by the code:* the files in `sql/queries/`.
+   The read-only login `grid_reader`, used by the analysis notebooks and the dashboard, is created by no file in this
+   repo; how it was set up is not recorded here.
 3. **Backfill.** Put the OPSD `time_series_60min_singleindex.csv` in `data/`, then run
    `python -m pipelines.ingestion.opsd_loader`, `entsoe_prices`, `entsoe_quantities` and `openmeteo_weather` (each has
    `--zone`, `--start`, `--end`). The ENTSO-E backfill made 576 requests in 82 minutes (`CLAUDE.md`).

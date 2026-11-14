@@ -49,5 +49,5 @@ This was **not tested** here: the export was only checked to be well-formed XML.
    prints the plan.
 5. To stop it again: `Disable-ScheduledTask -TaskPath "\GridAnalytics\" -TaskName "Incremental-Hourly"`.
 
-The `.env` file with the database and ENTSO-E settings must exist in the repo root first (names in `env.example.txt`).
+The `.env` file with the database and ENTSO-E settings must exist in the repo root first (names in `.env.example`).
 The scheduler stores no secret: the task only starts the Python process, which reads `.env` itself.
