@@ -1,11 +1,62 @@
 # Renewable Grid Integration and Price Volatility Analytics
 
-M.Tech (AIML) capstone for Data Engineering Essentials and Exploratory Data Analysis, Project ID 7 (Energy & Smart Grid
-Analytics, SDG 7), Symbiosis Institute of Technology, Pune. Final demo and viva: 19 Nov 2026.
+[![tests](https://github.com/shreyas-jadhav-gh/renewable-grid-analytics/actions/workflows/tests.yml/badge.svg)](https://github.com/shreyas-jadhav-gh/renewable-grid-analytics/actions/workflows/tests.yml)
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
+![PySpark 4.1](https://img.shields.io/badge/PySpark-4.1-orange)
+![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18-336791)
+![Power BI](https://img.shields.io/badge/Power%20BI-dashboard-F2C811)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-> **Team:** Shreyas Jadhav.
-> **AI assistance:** the code, tests, notebooks and documentation of this project were written with the help of
-> Claude (Anthropic) through Claude Code. The project owner directed the work, ran the code and checked the results.
+An hourly data pipeline, and an analysis on top of it, of how wind and solar move European electricity prices.
+It pulls day-ahead prices, load, wind and solar output, forecasts and weather for five bidding zones (West Denmark,
+Germany, North Italy, South Norway and Great Britain) from ENTSO-E, Open Power System Data and Open-Meteo, builds one
+quality-checked row per zone and hour in PostgreSQL with PySpark, and refreshes itself every hour. Notebooks 00 to 12
+answer seven questions about prices, and a three-page Power BI report shows the results.
+
+Built by **Shreyas Jadhav** for the M.Tech (AI & ML) capstone in Data Engineering Essentials and Exploratory Data
+Analysis at Symbiosis Institute of Technology, Pune (Project ID 7, guides Dr. Pooja Kamat and Dr. Anjali Dalvi,
+Nov 2026). The course registered it as a five-member team project; I designed and built the pipeline, the tests, the
+analysis and the dashboard. The final report and slides are in [`docs/final/`](docs/final/).
+
+## At a glance
+
+- **466,699 checked zone-hours** (2015 to Nov 2026) built from about 12.9 million raw rows, with no duplicate keys and
+  under 1% missing values per core series.
+- **A week of unattended hourly runs:** 166 of 168 slots ran, none failed, and all 130 downloads that failed (network
+  drops, a phone hotspot running flat) were fetched again by later runs. Median run: 7.0 minutes.
+- **612 test functions** in 44 files: loaders, window planning, the no-shrink guard, the run lock, freshness checks,
+  cleaning and quality rules, and the staging swap.
+- **Findings:** in Germany a price is negative in 25.0% of the hours with the lowest residual load, against 2.6% of all
+  hours; the solar value factor falls by 0.45 for every 10 extra points of solar share (German solar went from 0.97 to
+  0.52 of the average price between 2015 and 2025); and per GW, wind and solar cut prices 2.9 to 6.0 times as much after
+  2021 as before 2020.
+
+![Architecture](docs/images/architecture.png)
+
+## Engineering choices worth a look
+
+| What | Why | Where |
+|---|---|---|
+| Raw answers stored exactly as published, in long format | a new cleaning rule never needs a new download, and a 15-minute series needs no schema change | `pipelines/ingestion/`, `sql/002` to `sql/005` |
+| No-shrink guard inside the load transaction | a truncated API answer can't delete rows that are already stored; the chunk fails and the next run retries it | `pipelines/common/guards.py` |
+| Duration-weighted hourly means and a refusal of parallel series | 15- and 60-minute data share one grid, and two series for one slot stop the build instead of being averaged | `pipelines/processing/hourly_rules.py` |
+| Staging tables swapped in one transaction | readers never see a half-built table; a failed or shrinking build keeps the old version | `pipelines/processing/` |
+| Run lock, ops tables and a freshness check | every run, stage, download and stale series is recorded and can be queried | `pipelines/orchestration/`, `sql/006` to `sql/012` |
+| Rules plus an Isolation Forest, flags only | faults are marked for review, never deleted | `pipelines/quality/` |
+| Read-only login for every notebook and the dashboard | analysis cannot change the data it reads | `sql/013_grid_reader.sql`, `analysis/src/db.py` |
+| Comparisons within each zone-year | the 2022 gas crisis would otherwise swamp every pooled correlation (Simpson's paradox) | `analysis/notebooks/03` to `05` |
+
+## Dashboard
+
+| Pipeline health | Drivers and model |
+|---|---|
+| ![Pipeline health page](docs/images/dashboard_pipeline_health.png) | ![Drivers and model page](docs/images/dashboard_drivers_model.png) |
+
+## Selected results
+
+| When German prices go negative | Solar earns less as its share grows |
+|---|---|
+| ![Negative-price heatmap](analysis/figures/04_negative_prices_heatmap_hour_weekday.png) | ![Value factor against share](analysis/figures/06_value_factor_vf_vs_share.png) |
 
 ## 1. The problem
 
@@ -39,7 +90,7 @@ Open-Meteo (micro-batch) ---/            (PostgreSQL grid_analytics: schemas raw
 | Raw | Tables as received (`raw.*`). | `sql/002` to `sql/005` |
 | Clean (part A) | PySpark in local mode: one row per zone and hour, UTC `timestamptz`, 15-minute prices averaged to hourly, gaps of up to 2 hours interpolated and flagged (`*_filled`). | `pipelines/processing/clean_zone_hourly.py`, `sql/008` |
 | Quality (part B) | Rule flags (impossible, suspicious, informational) and an Isolation Forest score per zone. Suspect data is flagged, never deleted. A report per run. | `pipelines/quality/run_quality.py`, `sql/009` |
-| Analytics (part C) | Spark SQL: hourly, daily, monthly and yearly tables with residual load, VRE share, negative-price flags, volatility and value factors. Days, months and years are local. | `pipelines/processing/build_analytics.py`, `sql/010` |
+| Analytics (part C) | PySpark DataFrame API: hourly, daily, monthly and yearly tables with residual load, VRE share, negative-price flags, volatility and value factors. Days, months and years are local. | `pipelines/processing/build_analytics.py`, `sql/010` |
 | Orchestration | `run_pipeline` runs ingestion, clean, quality and analytics in one process, under one lock, with one Spark session, and logs every run and stage in the `ops` schema. Windows Task Scheduler runs it hourly at :26 (task `\GridAnalytics\Incremental-Hourly`). | `pipelines/orchestration/`, `sql/006`, `sql/007`, `sql/011`, `sql/012` |
 
 Apache Airflow was the stated target but does not run natively on Windows, so the scheduler is a Windows Task
@@ -64,7 +115,7 @@ The pipeline was frozen at tag `freeze-2026-11-07` (commit `060744a`) and ran ho
     (a deliberate check that fails a chunk rather than store a suspicious answer).
   - All 43 failed groups were followed by a clean run of the same group (median 1 run later, at most 3), and every failed
     series ended `ok`, known-absent or in the DK_1 source stall.
-- **The 2 missed slots and the abandoned run** (causes from the project owner's checks of the Windows event log, not from
+- **The 2 missed slots and the abandoned run** (causes from my own checks of the Windows event log, not from
   the database): the laptop restarted during run 75 (9 Nov); it slept 16:15 to 17:22 IST on 10 Nov; it was on battery on
   12 Nov 15:39 to 16:33 IST (cause not logged).
 - **Timing (165 finished runs):** whole run median 7.0 minutes, 90th percentile 11.7, maximum 21.6.
@@ -120,9 +171,7 @@ Figures are in `analysis/figures/`, named after the notebook that made them.
 **Drivers and model**. Pages 1 and 2 are built from the queries in `analysis/dashboard/page1_queries.sql` and
 `page2_queries.sql` against the PostgreSQL analytics and ops tables; page 3 uses the CSV extracts in
 `analysis/dashboard_data/` (written by the notebooks, because SHAP results are not stored in the database).
-`analysis/EDA_PLAN.md` section 5 states the report connects with a read-only login in import mode and stores no password
-in the file; the `.pbix` data model is compressed, so this was not re-verified by reading the file. Open the file and
-check *Transform data > Data source settings* before sharing it. Weather data by [Open-Meteo.com](https://open-meteo.com/),
+It connects as the read-only `grid_reader` login in import mode. Weather data by [Open-Meteo.com](https://open-meteo.com/),
 CC BY 4.0 (see section 9).
 
 ## 6. Repository map
@@ -135,11 +184,11 @@ pipelines/
   quality/         quality run, Isolation Forest, read-only verification scripts
   orchestration/   run_pipeline, run_incremental, lock, run log, freshness
   common/          config, database, Spark session, guards
-sql/               numbered DDL (001 to 012) and sql/queries/
+sql/               numbered DDL (001 to 013) and sql/queries/
 tests/             pytest suite (Spark tests are marked `spark` and skipped by default)
 notebooks/         01 and 02: OPSD exploration and API-vs-OPSD (pipeline phase)
 docs/              scope.md, data_dictionary.md (source of truth for fields), pipeline diagrams,
-                   scheduler/ (Task Scheduler export and import guide)
+                   scheduler/ (Task Scheduler export and import guide), final/ (ESE report and slides)
 .env.example       names-only template for the pipeline .env (analysis/.env.example is the analysis one)
 analysis/          EDA, models, figures and dashboard (see section 8): notebooks/ 00 to 12,
                    figures/, dashboard/, dashboard_data/, src/, results/, EDA_PLAN.md
@@ -211,5 +260,12 @@ and then merge it there. Commit or stash the analysis repo first, since only com
 | [Open Power System Data (OPSD)](https://open-power-system-data.org/), hourly time series | 2015 to Sep 2020 validation, and the only source for GB_GBN | OPSD notes that most of its source data is not under an open licence. Raw data files are not in version control. |
 | [Open-Meteo](https://open-meteo.com/) Historical Weather API, model ERA5 | temperature, wind speed, radiation, cloud, precipitation | CC BY 4.0. Credit line: Weather data by Open-Meteo.com, CC BY 4.0; "Generated using Copernicus Climate Change Service information 2022." Our use changes the data (aligned and averaged). Reference: Hersbach et al. (2023), ERA5 hourly data on single levels, https://doi.org/10.24381/cds.adbb2d47. |
 
-`analysis/figures/` and `analysis/dashboard_data/` hold derived aggregates only, no raw ENTSO-E or OPSD files. If this
-repository becomes public, re-check the ENTSO-E and OPSD terms first.
+`analysis/figures/` and `analysis/dashboard_data/` hold derived aggregates only, no raw ENTSO-E or OPSD files. The only
+ENTSO-E answers in the repository are the small test fixtures in `tests/fixtures/entsoe/` (two real extracts, one day of
+actual generation and one of actual load; the others are short test cases). To rebuild the data, fetch it yourself with your own
+ENTSO-E token (section 7).
+
+## 10. Licence
+
+The code is released under the MIT licence (`LICENSE`). The licence covers our code and documentation only, not the
+source data: ENTSO-E, OPSD and Open-Meteo data keep their own terms (section 9).

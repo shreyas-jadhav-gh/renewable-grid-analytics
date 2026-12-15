@@ -377,13 +377,15 @@ def test_unknown_component_is_a_usage_error() -> None:
 def test_dry_run_prints_the_windows_and_touches_nothing(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # the lock file lives in tmp_path: the real one exists whenever a scheduled run is going, which must not decide this test
     monkeypatch.setattr(ri, "LOCK_PATH", tmp_path / "run.lock")
+    engine = None
     try:
         engine = db.get_engine()
         engine.connect().close()
     except Exception as exc:
         pytest.skip(f"PostgreSQL not reachable ({type(exc).__name__})")
     finally:
-        engine.dispose()
+        if engine is not None:
+            engine.dispose()
     with caplog.at_level(logging.INFO):
         assert ri.main(["--dry-run", "--zone", "DK_1"]) == 0
     assert "DRY RUN" in caplog.text and "DK_1 prices [" in caplog.text and "DK_1 weather [" in caplog.text
