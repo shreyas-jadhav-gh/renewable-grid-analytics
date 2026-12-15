@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Count the pipeline code, not the notebook outputs, in GitHub's language bar
+*.ipynb linguist-documentation
