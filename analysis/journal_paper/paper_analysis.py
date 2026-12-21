@@ -23,10 +23,9 @@ Outputs, under --out (default: the folder that holds the frozen CSV):
 Requires Python 3.10+, numpy, pandas, scipy, statsmodels and matplotlib.
 Runs in about five minutes on a laptop.
 
-Example (from the repository root):
-  python scripts/paper_analysis.py \
-      --frozen "Claude outputs/2026-12-19_journal_paper/zone_hourly_frozen.csv" \
-      --gas PNGASEUUSDM.csv --icap icap_2015_2018.csv icap_2019_2026.csv
+Example (from the repository root; README.md in this folder says where each input comes from):
+  python analysis/journal_paper/paper_analysis.py --frozen zone_hourly_frozen.csv \
+      --gas PNGASEUUSDM.csv --icap icap_2015_2018.csv icap_2019_2026.csv --out paper_run
 """
 import argparse
 import csv
@@ -598,7 +597,9 @@ def fig_merit_order(yr, main):
         axc.plot([m.loc['srmc', 'ratio'], m.loc['absolute', 'ratio']], [yy, yy], color='0.82', lw=1.0, zorder=1)
         axc.plot([m.loc[ALT, 'ratio'].min(), m.loc[ALT, 'ratio'].max()], [yy, yy], color=COL[rg], lw=2.4, alpha=0.35,
                  solid_capstyle='butt', zorder=2)
-        axc.plot([m.loc['mp', 'ratio_lo'], m.loc['mp', 'ratio_hi']], [yy - 0.2, yy - 0.2], color=COL[rg], lw=0.9, zorder=3)
+        # 95% interval on the log ratio, as in Table II: the delta interval r +/- h becomes r * exp(+/- h / r)
+        r_mp, half = m.loc['mp', 'ratio'], (m.loc['mp', 'ratio_hi'] - m.loc['mp', 'ratio_lo']) / (2 * m.loc['mp', 'ratio'])
+        axc.plot([r_mp * np.exp(-half), r_mp * np.exp(half)], [yy - 0.2, yy - 0.2], color=COL[rg], lw=0.9, zorder=3)
         axc.plot(m.loc['absolute', 'ratio'], yy, marker=MK[rg], color=COL[rg], ms=5.5, ls='none', zorder=4)
         axc.plot(m.loc['mp', 'ratio'], yy - 0.2, marker=MK[rg], mfc='white', mec=COL[rg], mew=1.2, ms=5.5, ls='none', zorder=4)
         axc.plot(m.loc['srmc', 'ratio'], yy + 0.2, marker='D', mfc='white', mec='#333333', mew=1.0, ms=4.2, ls='none', zorder=4)
